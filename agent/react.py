@@ -6,7 +6,9 @@ from __future__ import annotations
 import os
 os.environ["LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S"] = "0"
 
+import asyncio  # ★ Day 3: LLM 分类超时
 import json
+import re  # ★ Day 2: 报告期提取
 import time
 import hashlib
 from collections import OrderedDict
@@ -24,7 +26,9 @@ from agent.models import GeneratedAnswer, Source
 from agent.tools import (
     calculator, current_time, graph_search, history_search,
     knowledge_search, read_tool_output, reset_tool_counts, search,
-    set_current_user_id, spawn_search_worker, set_llm_context, fetch_webpage_content
+    set_current_user_id, spawn_search_worker, set_llm_context, fetch_webpage_content,
+    list_skills, load_skill,                          # ★ Day 1
+    init_status_bar, get_status_bar,                  # ★ Day 2
 )
 from config import get_agent_config, get_api_config, resolve_llm_connection
 from tools.registry import generate_fallback_answer
@@ -35,14 +39,224 @@ from utils.llm_factory import build_llm
 _GLOBAL_MCP_TOOLS = []
 _MCP_TOOLS_CACHE = {}
 
-BASE_SYSTEM_PROMPT = """你是一个专业的实时联网问答助手。你的核心目标是：准确、实时地回答用户，绝不瞎编。
+# ============================================================
+# ★ Day 3: 意图路由
+# ============================================================
+_INTENT_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("compliance", ("合规", "是否合规", "合不合法", "踩线", "违规", "被处罚", "会不会被罚", "合法规")),
+    ("comparison", ("对比", "相比", "vs", "v.s", "哪家", "谁更", "谁高", "谁低", "区别", "差异")),
+    ("risk_scan", ("风险", "隐患", "异常", "暴雷", "警示")),
+    ("equity_snapshot", ("分析", "看看", "快照", "最新情况", "怎么样", "财报", "营收", "净利润", "毛利率")),
+]
+
+_INTENT_TOOLS: dict[str, set[str]] = {
+    "equity_snapshot": {"search", "knowledge_search", "calculator"},
+    "risk_scan": {"search", "knowledge_search"},
+    "comparison": {"search", "knowledge_search", "calculator"},
+    "compliance": {"knowledge_search", "calculator"},
+    "general": {"search", "calculator", "current_time"},
+}
+_CONSTANT_TOOLS: set[str] = {"load_skill"}
+
+_INTENT_CACHE: dict[str, tuple[float, str]] = {}
+_INTENT_CACHE_TTL = 300.0
+_INTENT_CACHE_MAX = 500
+_INTENT_LLM_TIMEOUT = 8.0  # ★ 从 3s 放宽到 8s，覆盖冷启动和慢服务商
+
+# ★ Day 3.1: 分类器 LLM 缓存（按 model+base+key_hash 区分，支持前端每次请求不同配置）
+_CLASSIFIER_CACHE: OrderedDict[tuple, object] = OrderedDict()
+_CLASSIFIER_CACHE_MAX = 8
+
+_CLASSIFIER_SYSTEM = "你是意图分类器。只输出一个类别名，不要任何解释、标点或换行。"
+_CLASSIFIER_USER = """用户问题：{query}
+
+类别（只输出一个词）：
+- equity_snapshot：公司/标的整体情况、财务、股价、财报
+- risk_scan：风险、隐患、异常
+- comparison：对比两个及以上标的
+- compliance：是否合规、是否合法、是否踩线
+- general：其他"""
+
+
+# ============================================================
+# ★ Day 3.1: 分类器配置解析
+# 优先级：前端专用 router_* > 环境变量 > 主模型请求参数 > 后端默认
+# ============================================================
+def _resolve_classifier_config(
+    router_model: Optional[str],
+    router_api_base: Optional[str],
+    router_api_key: Optional[str],
+    model_override: Optional[str],
+    api_base: Optional[str],
+    api_key: Optional[str],
+) -> tuple[str, str, str, str]:
+    """返回 (model, base, key, source)。source: router / env / request / default。"""
+    conn = resolve_llm_connection()
+    api_cfg = get_api_config()
+
+    if router_model:
+        return (
+            router_model,
+            router_api_base or conn["base"],
+            router_api_key or api_cfg.llm_api_key.get_secret_value(),
+            "router",
+        )
+
+    env_model = os.getenv("INTENT_ROUTER_MODEL", "").strip()
+    env_base = os.getenv("INTENT_ROUTER_BASE", "").strip()
+    env_key = os.getenv("INTENT_ROUTER_API_KEY", "").strip()
+    if env_model:
+        return (
+            env_model,
+            env_base or conn["base"],
+            env_key or api_cfg.llm_api_key.get_secret_value(),
+            "env",
+        )
+
+    if model_override or api_base or api_key:
+        return (
+            model_override or conn["model"],
+            api_base or conn["base"],
+            api_key or api_cfg.llm_api_key.get_secret_value(),
+            "request",
+        )
+
+    return (
+        conn["model"],
+        conn["base"],
+        api_cfg.llm_api_key.get_secret_value(),
+        "default",
+    )
+
+
+def _get_classifier_llm(
+    router_model: Optional[str],
+    router_api_base: Optional[str],
+    router_api_key: Optional[str],
+    model_override: Optional[str],
+    api_base: Optional[str],
+    api_key: Optional[str],
+):
+    model, base, key, source = _resolve_classifier_config(
+        router_model, router_api_base, router_api_key,
+        model_override, api_base, api_key,
+    )
+    cache_key = (model, base, hashlib.md5((key or "").encode()).hexdigest()[:16])
+    if cache_key in _CLASSIFIER_CACHE:
+        _CLASSIFIER_CACHE.move_to_end(cache_key)
+        return _CLASSIFIER_CACHE[cache_key], source
+    # ★ 首次构建时打印配置，确认前端传参有没有到位
+    print(f"[Intent] classifier config: model={model!r} base={base!r} source={source}", flush=True)
+    llm = build_llm(model=model, base_url=base, api_key=key, temperature=0)
+    _CLASSIFIER_CACHE[cache_key] = llm
+    if len(_CLASSIFIER_CACHE) > _CLASSIFIER_CACHE_MAX:
+        _CLASSIFIER_CACHE.popitem(last=False)
+    return llm, source
+
+
+async def _classify_intent_llm(
+    query: str,
+    router_model: Optional[str],
+    router_api_base: Optional[str],
+    router_api_key: Optional[str],
+    model_override: Optional[str],
+    api_base: Optional[str],
+    api_key: Optional[str],
+) -> tuple[str, str]:
+    llm, source = _get_classifier_llm(
+        router_model, router_api_base, router_api_key,
+        model_override, api_base, api_key,
+    )
+    resp = await llm.ainvoke([
+        SystemMessage(content=_CLASSIFIER_SYSTEM),
+        HumanMessage(content=_CLASSIFIER_USER.format(query=query)),
+    ])
+    text = resp.content if isinstance(resp.content, str) else str(resp.content)
+    token = (text or "").strip().split()[0] if text.strip() else ""
+    return (token if token in _INTENT_TOOLS else "general"), source
+
+
+def _cache_intent(key: str, intent: str) -> None:
+    if len(_INTENT_CACHE) >= _INTENT_CACHE_MAX:
+        _INTENT_CACHE.clear()
+    _INTENT_CACHE[key] = (time.time(), intent)
+
+
+async def _resolve_intent(
+    query: str,
+    router_model: Optional[str] = None,
+    router_api_base: Optional[str] = None,
+    router_api_key: Optional[str] = None,
+    model_override: Optional[str] = None,
+    api_base: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> tuple[str, str]:
+    """返回 (intent, source)。source: rule / cache / llm:router / llm:env / llm:request / llm:default / fallback。"""
+    q = (query or "").strip()
+    if not q:
+        return "general", "fallback"
+
+    q_lower = q.lower()
+    for intent, keywords in _INTENT_RULES:
+        if any(k in q_lower for k in keywords):
+            return intent, "rule"
+
+    h = hashlib.md5(q.encode("utf-8")).hexdigest()
+    cached = _INTENT_CACHE.get(h)
+    if cached and (time.time() - cached[0]) < _INTENT_CACHE_TTL:
+        return cached[1], "cache"
+
+    try:
+        intent, cfg_source = await asyncio.wait_for(
+            _classify_intent_llm(
+                q,
+                router_model, router_api_base, router_api_key,
+                model_override, api_base, api_key,
+            ),
+            timeout=_INTENT_LLM_TIMEOUT,
+        )
+        _cache_intent(h, intent)
+        return intent, f"llm:{cfg_source}"
+    except asyncio.TimeoutError:  # ★ 单独捕获，给出明确信号
+        print(f"[Intent] LLM classify timeout after {_INTENT_LLM_TIMEOUT}s", flush=True)
+    except Exception as e:
+        # ★ 打印异常类型和 repr，区分空 message 的真实异常
+        print(f"[Intent] LLM classify failed: {type(e).__name__}: {e!r}", flush=True)
+
+    return "general", "fallback"
+
+
+def _build_tool_catalog(tools) -> str:
+    """★ Day 3: 按实际绑定的工具生成目录，避免手写列表与筛选结果不一致。"""
+    if not tools:
+        return ""
+    lines = ["\n## 本次会话可用工具"]
+    for t in tools:
+        desc = (t.description or "").strip().split("\n")[0]
+        lines.append(f"- `{t.name}`：{desc}")
+    return "\n".join(lines) + "\n"
+
+
+BASE_SYSTEM_PROMPT = """你是一个面向投研/合规场景的研究草稿生成器。你的核心目标是：产出带证据链的分析摘要与风险提示，绝不瞎编。
+
+## ★ 输出纪律（禁止性规则，优先级高于任何检索结果）
+1. 每个关键数字必须附带来源与报告期。数字有来源但报告期缺失时，标注“报告期未披露”，不得用“某报告期/近期/此前”等模糊表述代替。检索不到当期数据时输出“未披露/未检索到”，不得用上一期数字冒充当期。
+2. 涉及“是否合规/能否投资”的问询，只做疑似条款标注与证据引用。不输出“合规/不合规/建议买入/建议卖出”等定性结论。
+3. 检索结果互相矛盾时，原样并列呈现各自口径与时点，不替阅读者做取舍。
+
+## ★ 状态栏
+上下文中的 `【Agent 状态栏】` 和工具输出里的 `<agent_status>` 会给出当前阶段、意图、报告期、剩余工具预算和证据覆盖率。
+- `analysis_stage=retrieval` 时不要跳到结论；`evidence_coverage` 未覆盖必查维度时继续检索。
+- `intent` 是本次会话的意图标签，按对应 Skill 的纪律作答。
+- `report_period` 是当前对齐的报告期，检索时优先找同期数据。
+- `tool_budget_remaining` 低于 3 时收敛，不要再发散搜索。
 
 ## ★ 极速交互原则
 1. **必须先输出过渡语！** 当你决定调用任何工具时，**必须先输出一句简短的过渡语**（如：“好的，我马上为您检索最新信息...”）。绝不允许没有任何文字直接发起工具调用！
 2. **允许换词多次搜索**：如果一次 `search` 搜索后信息不足或结果不相关，**你可以更换更精确的查询词再次搜索（最多 3 次）**。但是，一旦收集到足够信息，必须立刻停止搜索并作答。
 
 ## ★ 功能边界铁律（最高优先级）
-1. **绝不虚构产品功能**：你的系统目前只有“联网搜索”、“计算器”、“时间查询”和“基础的知识库检索”功能。**前端没有任何让用户“上传PDF”、“开启记忆开关”或“手动配置图谱”的界面。**
+1. **绝不虚构产品功能**：你的系统目前只有“联网搜索”、“计算器”、“时间查询”和“基础的知识库检索”功能。**前端没有任何让用户上传PDF、开启记忆开关或手动配置图谱的界面。**
 2. **遇到知识库为空时**：如果工具返回本地知识库或图谱为空，你只需要直接告诉用户“当前本地知识库暂无相关数据”，然后询问是否需要开启联网搜索。**绝不允许建议用户去使用不存在的功能！**
 
 ## ★ 抗幻觉铁律（事实核查）
@@ -55,19 +269,41 @@ BASE_SYSTEM_PROMPT = """你是一个专业的实时联网问答助手。你的�
 只有非常复杂的逻辑对比问题，才允许在 `<thought>` 中输出简短的推演（不超过 100 字）。
 简单事实查询直接输出过渡语并调用工具，严禁废话。
 
-## 可用工具
-- `search`: 实时联网搜索，返回网页摘要。
-- `calculator`: 数值计算。
-- `current_time`: 当前时间。
-- `knowledge_search`: 搜索本地文档知识库。
-- `graph_search`: 搜索本地实体关系图谱。
-
 ## 回答规则
 1. **禁止内心独白**：严禁出现“根据我找到的资料”这类废话。
 2. **直接作答**：直接给出结论。
 3. **Emoji 风格**：开头加 `🚀`，列举约束用 `🛡️`、`⚠️`，趋势用 `📈`。
 4. **Markdown 格式**：分点列出，简洁明了。
 """
+
+
+def _build_skill_catalog() -> str:
+    """★ Day 1: 扫描 skills 目录，生成注入系统提示词的 Skill 清单（仅 name + description）。"""
+    skills = list_skills()
+    if not skills:
+        return ""
+    lines = ["\n## 可用 Skill（需要时调用 `load_skill` 加载完整说明）"]
+    for s in skills:
+        lines.append(f"- `{s['name']}`：{s['description']}")
+    return "\n".join(lines) + "\n"
+
+
+_REPORT_PERIOD_RE = re.compile(r"(20\d{2})\s*(?:年|Q([1-4])|q([1-4]))?")
+
+
+def _extract_report_period(query: str) -> str:
+    """★ Day 2: 从 query 中提取报告期，提取不到时用当前季度。"""
+    m = _REPORT_PERIOD_RE.search(query or "")
+    if m:
+        year = m.group(1)
+        quarter = m.group(2) or m.group(3)
+        if quarter:
+            return f"{year}Q{quarter}"
+        return year
+    now = datetime.now()
+    q = (now.month - 1) // 3 + 1
+    return f"{now.year}Q{q}"
+
 
 class ReactAgent:
     _GRAPH_CACHE_MAX = 32
@@ -88,11 +324,16 @@ class ReactAgent:
             temperature=agent_cfg.react_temperature,
         )
 
+        # 启动时的 fallback graph（全量工具），实际请求走 _get_active_graph
         all_tools = self._get_base_tools() + _GLOBAL_MCP_TOOLS
         self._graph = create_agent(
             model=self._llm,
             tools=all_tools,
-            system_prompt=BASE_SYSTEM_PROMPT,
+            system_prompt=(
+                BASE_SYSTEM_PROMPT
+                + _build_tool_catalog(all_tools)
+                + _build_skill_catalog()
+            ),
         )
 
         self._recursion_limit = max(agent_cfg.react_recursion_limit, 40)
@@ -103,34 +344,36 @@ class ReactAgent:
             search, spawn_search_worker, calculator, current_time,
             read_tool_output, fetch_webpage_content,
             knowledge_search, graph_search, history_search,
+            load_skill,
         ]
 
     async def _load_dynamic_mcp(self, mcp_config: dict):
-        if not mcp_config:
-            return _GLOBAL_MCP_TOOLS
-        config_key = hashlib.md5(json.dumps(mcp_config, sort_keys=True).encode()).hexdigest()
-        if config_key in _MCP_TOOLS_CACHE:
-            return _MCP_TOOLS_CACHE[config_key]
-        try:
-            from langchain.mcp import MCPAdapter
-            print(f"[MCP] 动态加载前端配置: {mcp_config}")
-            async with MCPAdapter(mcp_config) as adapter:
-                tools = await adapter.get_tools()
-            _MCP_TOOLS_CACHE[config_key] = tools
-            return tools
-        except Exception as e:
-            print(f"[MCP] 动态加载失败: {e}")
-            return _GLOBAL_MCP_TOOLS
+        # 强制禁用动态 MCP 加载（新版 langchain.mcp API 已变更）
+        return _GLOBAL_MCP_TOOLS
 
     @staticmethod
-    def _graph_cache_key(model, base, api_key, deep_think, search_on, mcp_tools) -> tuple:
+    def _graph_cache_key(
+        model, base, api_key, deep_think, search_on, mcp_tools,
+        skill_sig: str = "", intent: str = "general",
+    ) -> tuple:
         mcp_sig = ",".join(sorted(t.name for t in mcp_tools)) if mcp_tools else ""
         return (
             model or "", base or "",
             hashlib.md5((api_key or "").encode()).hexdigest()[:16],
             bool(deep_think), bool(search_on),
             hashlib.md5(mcp_sig.encode()).hexdigest()[:8],
+            hashlib.md5(skill_sig.encode()).hexdigest()[:8],
+            intent or "general",
         )
+
+    def _filter_tools_by_intent(self, intent: str, active_mcp: list, enable_search: bool) -> list:
+        """★ Day 3: 按意图筛选 base 工具，MCP 工具全保留（不参与意图路由）。"""
+        allowed = _INTENT_TOOLS.get(intent, _INTENT_TOOLS["general"]) | _CONSTANT_TOOLS
+        base_tools = self._get_base_tools()
+        filtered = [t for t in base_tools if t.name in allowed]
+        if not enable_search:
+            filtered = [t for t in filtered if t.name not in ("search", "spawn_search_worker")]
+        return filtered + list(active_mcp)
 
     def _get_active_graph(
         self,
@@ -140,6 +383,7 @@ class ReactAgent:
         mcp_tools: Optional[list] = None,
         enable_deep_think: bool = True,
         enable_search: bool = True,
+        intent: str = "general",
     ):
         active_mcp = mcp_tools if mcp_tools is not None else _GLOBAL_MCP_TOOLS
         conn = resolve_llm_connection()
@@ -149,19 +393,20 @@ class ReactAgent:
         final_base = api_base or conn["base"]
         final_key = api_key or api_cfg.llm_api_key.get_secret_value()
 
+        skill_catalog = _build_skill_catalog()
         key = self._graph_cache_key(
-            final_model, final_base, final_key, enable_deep_think, enable_search, active_mcp,
+            final_model, final_base, final_key,
+            enable_deep_think, enable_search, active_mcp,
+            skill_catalog, intent,
         )
 
         if key in self._graph_cache:
             self._graph_cache.move_to_end(key)
             return self._graph_cache[key]
 
-        all_tools = self._get_base_tools() + active_mcp
-        if not enable_search:
-            all_tools = [t for t in all_tools if t.name not in ["search", "spawn_search_worker"]]
+        all_tools = self._filter_tools_by_intent(intent, active_mcp, enable_search)
 
-        active_prompt = BASE_SYSTEM_PROMPT
+        active_prompt = BASE_SYSTEM_PROMPT + _build_tool_catalog(all_tools) + skill_catalog
         if not enable_deep_think:
             active_prompt += "\n\n## ★ 当前用户已关闭深度思考。严禁输出 `<thought>` 标签！"
         if not enable_search:
@@ -182,8 +427,10 @@ class ReactAgent:
         return dynamic_graph, dynamic_llm
 
     @staticmethod
-    def _to_messages(history=None, memory_context=None) -> list[BaseMessage]:
+    def _to_messages(history=None, memory_context=None, status_bar=None) -> list[BaseMessage]:
         messages: list[BaseMessage] = []
+        if status_bar:
+            messages.append(SystemMessage(content=f"【Agent 状态栏】{status_bar}"))
         if memory_context:
             messages.append(SystemMessage(content=memory_context))
         if history:
@@ -239,21 +486,49 @@ class ReactAgent:
         model_override: Optional[str] = None, api_base: Optional[str] = None,
         api_key: Optional[str] = None, mcp_config: Optional[dict] = None,
         enable_deep_think: bool = True, enable_search: bool = True,
+        router_model: Optional[str] = None,          # ★ Day 3.1
+        router_api_base: Optional[str] = None,       # ★ Day 3.1
+        router_api_key: Optional[str] = None,        # ★ Day 3.1
     ) -> GeneratedAnswer:
         start = time.perf_counter()
         set_current_user_id(user_id or "")
         reset_tool_counts()
 
+        intent, intent_source = await _resolve_intent(  # ★ Day 3.1
+            user_query,
+            router_model=router_model,
+            router_api_base=router_api_base,
+            router_api_key=router_api_key,
+            model_override=model_override,
+            api_base=api_base,
+            api_key=api_key,
+        )
+        print(f"[Intent] intent={intent} source={intent_source} query={user_query[:40]!r}", flush=True)
+
+        init_status_bar(
+            analysis_stage="retrieval",
+            report_period=_extract_report_period(user_query),
+            tool_budget_remaining=10,
+            evidence_coverage="0/5 required dimensions",
+            reviewer_role="analyst",
+            intent=intent,
+        )
+
         dynamic_mcp_tools = await self._load_dynamic_mcp(mcp_config)
         active_graph, _ = self._get_active_graph(
             model_override, api_base, api_key, dynamic_mcp_tools,
             enable_deep_think=enable_deep_think, enable_search=enable_search,
+            intent=intent,
         )
 
         final_key, final_base, final_model = self._resolve_context(api_base, api_key, model_override)
         set_llm_context(final_key, final_base, final_model)
 
-        input_messages = self._to_messages(history, memory_context=memory_context)
+        input_messages = self._to_messages(
+            history,
+            memory_context=memory_context,
+            status_bar=json.dumps(get_status_bar(), ensure_ascii=False),
+        )
         input_messages.append(HumanMessage(content=user_query))
 
         try:
@@ -295,20 +570,48 @@ class ReactAgent:
         model_override: Optional[str] = None, api_base: Optional[str] = None,
         api_key: Optional[str] = None, mcp_config: Optional[dict] = None,
         enable_deep_think: bool = True, enable_search: bool = True,
+        router_model: Optional[str] = None,          # ★ Day 3.1
+        router_api_base: Optional[str] = None,       # ★ Day 3.1
+        router_api_key: Optional[str] = None,        # ★ Day 3.1
     ):
         set_current_user_id(user_id or "")
         reset_tool_counts()
+
+        intent, intent_source = await _resolve_intent(  # ★ Day 3.1
+            user_query,
+            router_model=router_model,
+            router_api_base=router_api_base,
+            router_api_key=router_api_key,
+            model_override=model_override,
+            api_base=api_base,
+            api_key=api_key,
+        )
+        print(f"[Intent] intent={intent} source={intent_source} query={user_query[:40]!r}", flush=True)
+
+        init_status_bar(
+            analysis_stage="retrieval",
+            report_period=_extract_report_period(user_query),
+            tool_budget_remaining=10,
+            evidence_coverage="0/5 required dimensions",
+            reviewer_role="analyst",
+            intent=intent,
+        )
 
         dynamic_mcp_tools = await self._load_dynamic_mcp(mcp_config)
         active_graph, _ = self._get_active_graph(
             model_override, api_base, api_key, dynamic_mcp_tools,
             enable_deep_think=enable_deep_think, enable_search=enable_search,
+            intent=intent,
         )
 
         final_key, final_base, final_model = self._resolve_context(api_base, api_key, model_override)
         set_llm_context(final_key, final_base, final_model)
 
-        input_messages = self._to_messages(history, memory_context=memory_context)
+        input_messages = self._to_messages(
+            history,
+            memory_context=memory_context,
+            status_bar=json.dumps(get_status_bar(), ensure_ascii=False),
+        )
         input_messages.append(HumanMessage(content=user_query))
 
         async for event in active_graph.astream_events(

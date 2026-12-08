@@ -45,7 +45,7 @@ else:
 
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
-from openinference.instrumentation.langchain import LangChainInstrumentor
+
 # ============================================================
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -95,7 +95,7 @@ app = FastAPI(
 
 FastAPIInstrumentor.instrument_app(app)
 HTTPXClientInstrumentor().instrument()
-LangChainInstrumentor().instrument()
+
 
 # ============================================================
 # CORS
@@ -265,6 +265,11 @@ class ChatRequest(BaseModel):
     mcp_config: Optional[dict] = Field(None, description="自定义 MCP 配置")
     enable_deep_think: Optional[bool] = Field(True, description="是否开启深度思考")
     enable_search: Optional[bool] = Field(True, description="是否开启联网搜索")
+
+    # ★ Day 3.1: 意图分类用轻量模型（可选，不填则后端按 env → 主模型 → 默认 回退）
+    router_model: Optional[str] = Field(None, description="意图分类模型 ID")
+    router_api_base: Optional[str] = Field(None, description="意图分类模型 API Base")
+    router_api_key: Optional[str] = Field(None, description="意图分类模型 API Key")
 
     fallback_provider: Optional[str] = Field(None, description="降级 Provider ID")
     fallback_model: Optional[str] = Field(None, description="降级模型 ID")
@@ -465,6 +470,10 @@ async def chat_stream(req: ChatRequest, request: Request):
             mcp_config=req.mcp_config,
             enable_deep_think=req.enable_deep_think,
             enable_search=req.enable_search,
+            # ★ Day 3.1: 意图分类轻量模型透传
+            router_model=req.router_model,
+            router_api_base=req.router_api_base,
+            router_api_key=req.router_api_key,
             fallback_model=fallback_conn["model"] if fallback_conn else None,
             fallback_api_base=fallback_conn["base"] if fallback_conn else None,
             fallback_api_key=fallback_conn["api_key"] if fallback_conn else None,

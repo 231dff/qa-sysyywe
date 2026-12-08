@@ -240,6 +240,10 @@ export default function ChatProvider({
         search_depth: settings.searchDepth, top_k: settings.topK,
         enable_deep_think: options?.deepThink ?? false,
         enable_search: options?.webSearch ?? true,
+        // ★ Day 3.1: 意图分类轻量模型（可选，留空则后端按 env → 主模型 → 默认 回退）
+        router_model: (customConfig.routerModel as string) || undefined,
+        router_api_base: (customConfig.routerApiBase as string) || undefined,
+        router_api_key: (customConfig.routerApiKey as string) || undefined,
         fallback_model: (customConfig.fallbackModel as string) || "qwen-turbo",
         fallback_api_base: (customConfig.fallbackApiBase as string) || undefined,
         fallback_api_key: (customConfig.fallbackApiKey as string) || undefined,

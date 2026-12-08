@@ -1,0 +1,24 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: reflow-data-job
+  namespace: agent-platform
+spec:
+  template:
+    spec:
+      containers:
+        - name: reflow
+          image: qa-sysyywe:local
+          imagePullPolicy: Never
+          command: ["python", "scripts/reflow_evals.py"]
+          envFrom:
+            - secretRef:
+                name: qa-sysyywe-secret # 里面包含 LANGFUSE_PUBLIC_KEY
+          volumeMounts:
+            - name: evals-data
+              mountPath: /app/evals/datasets
+      restartPolicy: OnFailure
+      volumes:
+        - name: evals-data
+          persistentVolumeClaim:
+            claimName: evals-data-pvc

@@ -31,11 +31,6 @@ from utils.llm_factory import build_llm
 # ============================================================
 # Unicode 安全层
 # ============================================================
-# 背景：LLM 流式 chunk 在 emoji / 4字节字符被切断时，会产生
-# 孤立 surrogate（如 "\ud83d"），Python str 允许构造，但 str.encode("utf-8")
-# 会抛 UnicodeEncodeError。下游 Starlette StreamingResponse 编码时必然触发。
-# 所有经 SSE 输出的字符串必须先过 _safe_str。
-# ============================================================
 def _safe_str(value) -> str:
     """确保字符串可以被 UTF-8 编码，孤立 surrogate 替换为 '?'。"""
     if not isinstance(value, str):
@@ -99,6 +94,10 @@ async def run_stream_sse(
     mcp_config: Optional[dict] = None,
     enable_deep_think: Optional[bool] = True,
     enable_search: Optional[bool] = True,
+    # ★ Day 3.1: 意图分类轻量模型（可选）
+    router_model: Optional[str] = None,
+    router_api_base: Optional[str] = None,
+    router_api_key: Optional[str] = None,
     fallback_model: Optional[str] = None,
     fallback_api_base: Optional[str] = None,
     fallback_api_key: Optional[str] = None,
@@ -149,6 +148,10 @@ async def run_stream_sse(
             mcp_config=mcp_config,
             enable_deep_think=enable_deep_think,
             enable_search=enable_search,
+            # ★ Day 3.1: 意图分类轻量模型透传
+            router_model=router_model,
+            router_api_base=router_api_base,
+            router_api_key=router_api_key,
         )
         aiter = stream.__aiter__()
 
@@ -288,6 +291,13 @@ async def run_stream_sse(
                     yield _sse_event(
                         "progress",
                         {"node": "search", "message": "正在委派子 Agent 进行多维度检索..."},
+                    )
+                elif "load_skill" in name:  # ★ Day 2: 前端可见 Skill 加载
+                    tool_input = data.get("input", {}) or {}
+                    sname = _safe_str(tool_input.get("name", "") or "")
+                    yield _sse_event(
+                        "progress",
+                        {"node": "skill", "message": f"正在加载 Skill: {sname}"},
                     )
 
             elif kind == "on_tool_end":

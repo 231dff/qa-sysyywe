@@ -4,13 +4,18 @@ import { useState, useEffect } from "react";
 import { useChat } from "../providers/ChatProvider";
 
 export default function SettingsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { theme, toggleTheme } = useChat(); // ★ 获取全局主题状态与切换方法
+  const { theme, toggleTheme } = useChat();
 
   const [provider, setProvider] = useState("");
   const [apiBase, setApiBase] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("");
-  const [mcpConfig, setMcpConfig] = useState(""); 
+  const [mcpConfig, setMcpConfig] = useState("");
+
+  // ★ Day 3.1: 意图分类轻量模型（可选）
+  const [routerModel, setRouterModel] = useState("");
+  const [routerApiBase, setRouterApiBase] = useState("");
+  const [routerApiKey, setRouterApiKey] = useState("");
 
   useEffect(() => {
     if (open) {
@@ -26,6 +31,12 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
           setApiKey(parsed.apiKey || "");
           // eslint-disable-next-line react-hooks/set-state-in-effect
           setModel(parsed.model || "");
+          // eslint-disable-next-line react-hooks/set-state-in-effect
+          setRouterModel(parsed.routerModel || "");
+          // eslint-disable-next-line react-hooks/set-state-in-effect
+          setRouterApiBase(parsed.routerApiBase || "");
+          // eslint-disable-next-line react-hooks/set-state-in-effect
+          setRouterApiKey(parsed.routerApiKey || "");
         } catch {
           // 忽略解析错误
         }
@@ -37,7 +48,10 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
   }, [open]);
 
   const handleSave = () => {
-    const config = { provider, apiBase, apiKey, model };
+    const config = {
+      provider, apiBase, apiKey, model,
+      routerModel, routerApiBase, routerApiKey,
+    };
     localStorage.setItem("custom_llm_config", JSON.stringify(config));
     localStorage.setItem("custom_mcp_config", mcpConfig);
     onClose();
@@ -50,6 +64,9 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
     setApiBase("");
     setApiKey("");
     setModel("");
+    setRouterModel("");
+    setRouterApiBase("");
+    setRouterApiKey("");
     setMcpConfig("");
     onClose();
   };
@@ -62,7 +79,7 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
         <h2 className="mb-4 text-lg font-bold text-gray-800 dark:text-gray-100 transition-colors">
           自定义大模型与工具设置
         </h2>
-        
+
         <div className="space-y-4">
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300 transition-colors">
@@ -116,6 +133,55 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
             />
           </div>
 
+          {/* ★ Day 3.1: 意图分类模型（可选） */}
+          <div className="border-t border-gray-200 dark:border-gray-700 pt-4">
+            <h3 className="mb-2 text-sm font-medium text-gray-900 dark:text-gray-100 transition-colors">
+              意图分类模型（可选）
+            </h3>
+            <p className="mb-3 text-xs text-gray-500 dark:text-gray-400 transition-colors">
+              留空时回退到主模型。建议填轻量模型以降低路由开销。
+            </p>
+
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-300 transition-colors">
+                  模型名称
+                </label>
+                <input
+                  type="text"
+                  value={routerModel}
+                  onChange={(e) => setRouterModel(e.target.value)}
+                  placeholder="如 moonshot-v1-8k"
+                  className="w-full rounded-md border border-gray-300 dark:border-gray-600 bg-transparent dark:bg-[#1e1e20] px-3 py-2 text-sm text-gray-900 dark:text-gray-200 focus:border-gray-900 dark:focus:border-gray-400 focus:outline-none transition-colors"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-300 transition-colors">
+                  API Base URL
+                </label>
+                <input
+                  type="text"
+                  value={routerApiBase}
+                  onChange={(e) => setRouterApiBase(e.target.value)}
+                  placeholder="留空则复用主模型 Base"
+                  className="w-full rounded-md border border-gray-300 dark:border-gray-600 bg-transparent dark:bg-[#1e1e20] px-3 py-2 text-sm text-gray-900 dark:text-gray-200 focus:border-gray-900 dark:focus:border-gray-400 focus:outline-none transition-colors"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-gray-700 dark:text-gray-300 transition-colors">
+                  API Key
+                </label>
+                <input
+                  type="password"
+                  value={routerApiKey}
+                  onChange={(e) => setRouterApiKey(e.target.value)}
+                  placeholder="留空则复用主模型 Key"
+                  className="w-full rounded-md border border-gray-300 dark:border-gray-600 bg-transparent dark:bg-[#1e1e20] px-3 py-2 text-sm text-gray-900 dark:text-gray-200 focus:border-gray-900 dark:focus:border-gray-400 focus:outline-none transition-colors"
+                />
+              </div>
+            </div>
+          </div>
+
           <div>
             <label className="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300 transition-colors">
               自定义 MCP Server 配置 (JSON)
@@ -130,7 +196,7 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
           </div>
         </div>
 
-        {/* ★ 新增：外观设置区域 */}
+        {/* 外观设置区域（原样保留） */}
         <div className="mt-6 border-t border-gray-200 dark:border-gray-700 pt-5">
           <h3 className="text-sm font-medium text-gray-900 dark:text-gray-100 mb-3 transition-colors">
             外观设置
@@ -144,8 +210,6 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
                 切换深色或浅色背景
               </span>
             </div>
-            
-            {/* 切换开关 */}
             <button
               onClick={toggleTheme}
               className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 dark:focus:ring-offset-gray-900 ${
@@ -161,7 +225,7 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
           </div>
         </div>
 
-        {/* 底部按钮 */}
+        {/* 底部按钮（原样保留） */}
         <div className="mt-6 flex justify-between items-center">
           <button
             onClick={handleClear}

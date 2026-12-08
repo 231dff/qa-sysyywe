@@ -25,6 +25,9 @@ from typing import Optional
 
 try:
     import redis as _redis_lib
+    from redis.backoff import ExponentialBackoff
+    from redis.retry import Retry
+    from redis.exceptions import ConnectionError, TimeoutError
 except ImportError:
     _redis_lib = None
 
@@ -64,6 +67,10 @@ class FeedbackStore:
                 client = _redis_lib.Redis(
                     host=host, port=port, db=db,
                     decode_responses=True, socket_timeout=3,
+                    # ★ 新增：重试机制，避免 Redis 重启导致连接永久断开
+                    retry=Retry(ExponentialBackoff(), 5),
+                    retry_on_error=[ConnectionError, TimeoutError],
+                    retry_on_timeout=True
                 )
                 client.ping()
                 self._redis = client

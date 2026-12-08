@@ -1,8 +1,13 @@
 # mcp_server.py
-from mcp.server.fastmcp import FastMCP
+import asyncio
+# 旧版本: from mcp.server.fastmcp import FastMCP
+# v2 版本:
+from mcp.server import MCPServer
 
 # 创建 MCP Server
-mcp = FastMCP("WeatherServer")
+# 旧版本: mcp = FastMCP("WeatherServer")
+# v2 版本:
+mcp = MCPServer("WeatherServer")
 
 @mcp.tool()
 def get_weather(city: str) -> str:
@@ -19,5 +24,5 @@ def get_air_quality(city: str) -> str:
     return f"{city} 今天的 AQI 为 45，空气质量优。"
 
 if __name__ == "__main__":
-    # 以 stdio (标准输入输出) 模式运行
-    mcp.run(transport="stdio")
+    # 在 MCP v2 中，官方推荐使用异步方式启动服务
+    asyncio.run(mcp.run_stdio_async())

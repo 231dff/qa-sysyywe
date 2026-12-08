@@ -7,14 +7,19 @@ export interface ChatRequest {
   model?: string | null;
   search_depth?: string | null;
   top_k?: number | null;
-  
-  provider?: string | null; 
+
+  provider?: string | null;
   api_base?: string | null;
   api_key?: string | null;
-  mcp_config?: Record<string, unknown> | null; // ✅ 修复：将 any 改为 unknown
+  mcp_config?: Record<string, unknown> | null;
 
   enable_deep_think?: boolean;
   enable_search?: boolean;
+
+  // ★ Day 3.1: 意图分类用轻量模型（可选，不填则回退到 env / 主模型）
+  router_model?: string | null;
+  router_api_base?: string | null;
+  router_api_key?: string | null;
 
   fallback_model?: string | null;
   fallback_api_base?: string | null;
@@ -22,7 +27,8 @@ export interface ChatRequest {
 }
 
 export interface ProgressEvent {
-  node: "rewrite" | "search" | "generate" | "fallback" | "score" | "reviewer" | "cache";
+  // ★ Day 3.1: 补上 streaming.py 已发送的 "skill" 节点，否则 TS 会报类型错误
+  node: "rewrite" | "search" | "generate" | "fallback" | "score" | "reviewer" | "cache" | "skill";
   message: string;
 }
 
@@ -51,7 +57,7 @@ export type SSEEvent =
   | { type: "error"; data: ErrorEvent }
   | { type: "revise"; data: { text: string } }
   | { type: "reasoning"; data: { text: string } }
-  | { type: "heartbeat"; data: Record<string, unknown> }; // ✅ 修复：将 any 改为 unknown
+  | { type: "heartbeat"; data: Record<string, unknown> };
 
 export interface ChatMessage {
   id: string;

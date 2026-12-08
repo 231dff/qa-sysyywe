@@ -13,6 +13,9 @@ import time
 from typing import Optional
 
 import redis
+from redis.backoff import ExponentialBackoff
+from redis.retry import Retry
+from redis.exceptions import ConnectionError, TimeoutError
 from sentence_transformers import SentenceTransformer
 
 from config import get_agent_config
@@ -56,6 +59,10 @@ class SemanticCache:
             decode_responses=False,
             socket_connect_timeout=2,
             socket_timeout=2,
+            # ★ 新增：重试机制
+            retry=Retry(ExponentialBackoff(), 5),
+            retry_on_error=[ConnectionError, TimeoutError],
+            retry_on_timeout=True
         )
         self._prefix = "semantic_cache:"
         self._ttl = ttl_seconds

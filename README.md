@@ -10,7 +10,9 @@ AIGC:
 ---
 # 智能搜索助手
 
-**一个会自己决定「要不要搜、搜几次、什么时候停」的问答服务。后端 LangGraph 的 ReAct Agent，前端 Next.js 16，对外只有一条 SSE 流式接口，本地一条命令就能跑起来。**
+**面向投研/合规场景的研究草稿生成器。Agent 产出带证据链的分析摘要与风险提示，标注“需分析师/合规官复核”，不直接生成投资建议或合规定性。**
+
+**一个会自己决定「要不要搜、搜几次、什么时候停」的问答服务。后端 LangGraph 的 ReAct Agent，前端 Next.js 16，对外只有一条 SSE 流式接口，本地一条命令就能跑起来**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license) [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776ab?logo=python&logoColor=white)](requirements.txt) [![Next.js](https://img.shields.io/badge/Next.js-16.2-black?logo=nextdotjs)](frontend/package.json) [![LangGraph](https://img.shields.io/badge/LangGraph-ReAct-1c3c3c)](agent/graph.py) [![Tests](https://img.shields.io/badge/tests-220%20passing-brightgreen)](tests) [![Evals](https://img.shields.io/badge/evals-6%20suites-blueviolet)](evals)
 

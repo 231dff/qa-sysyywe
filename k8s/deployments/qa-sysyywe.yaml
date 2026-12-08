@@ -1,3 +1,19 @@
+# ============================================================
+# 模型权重 PVC（bge-m3 约 4.3GB，运行时挂载，不进镜像）
+# 本地集群用默认 StorageClass 即可（k3s 为 local-path，Docker Desktop 为 hostpath）
+# ============================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qa-models-pvc
+  namespace: agent-platform
+spec:
+  accessModes:
+    - ReadWriteOnce          # 与 replicas: 1 匹配；多副本再改 RWX
+  resources:
+    requests:
+      storage: 10Gi          # 4.3GB 模型 + 余量
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,7 +22,7 @@ metadata:
   labels:
     app: qa-sysyywe
 spec:
-  replicas: 1                          # ★ 改回 1 副本，避免本地内存被模型撑爆
+  replicas: 1                          # 保持 1 副本，与 RWO PVC 匹配
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -27,7 +43,7 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
-        fsGroup: 1000
+        fsGroup: 1000                    # PVC 挂载时自动 chown 给 1000，appuser 可读
       containers:
         - name: qa-sysyywe
           image: qa-sysyywe:local
@@ -55,33 +71,34 @@ spec:
               value: "redis.agent-platform.svc.cluster.local"
             - name: REDIS_PORT
               value: "6379"
+            # 模型走 PVC + 离线模式，HF_ENDPOINT 实际不再生效，保留仅作兼容
             - name: HF_ENDPOINT
-              value: "https://hf-mirror.com"  # 确保模型下载走国内镜像
+              value: "https://hf-mirror.com"
+            - name: HF_HOME
+              value: "/app/models"       # 与 Dockerfile 中的 ENV 一致
           resources:
             requests:
               cpu: "200m"
               memory: "512Mi"
             limits:
               cpu: "2"
-              memory: "6Gi"                   # ★ 提升到 6Gi，防止模型加载时 OOMKilled
-          
-          # ★ 新增：启动探针。允许模型下载/加载最长 5 分钟（30 * 10s）
+              memory: "6Gi"              # 模型加载 + ReAct 循环，6Gi 合理
+
+          # 模型从 PVC 加载，不再需要下载；5 分钟窗口保留足够余量
           startupProbe:
             httpGet:
               path: /api/health
               port: 8000
             failureThreshold: 30
             periodSeconds: 10
-            
-          # 存活探针：startupProbe 成功后才开始生效
+
           livenessProbe:
             httpGet:
               path: /api/health
               port: 8000
             periodSeconds: 30
             failureThreshold: 3
-            
-          # 就绪探针：startupProbe 成功后才开始生效
+
           readinessProbe:
             httpGet:
               path: /api/health
@@ -98,11 +115,18 @@ spec:
               mountPath: /app/data
             - name: tmp
               mountPath: /tmp
+            - name: models
+              mountPath: /app/models
+              # 不设 readOnly: true —— 让 fsGroup 能完成 chown；
+              # 应用侧只读使用即可，不需要内核级只读
       volumes:
         - name: data
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        - name: models
+          persistentVolumeClaim:
+            claimName: qa-models-pvc
 ---
 apiVersion: v1
 kind: Service

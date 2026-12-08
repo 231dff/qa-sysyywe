@@ -117,6 +117,10 @@ class RedisSessionStore(_DictCompatMixin):
 
     def __init__(self, ttl_seconds: Optional[int] = None):
         import redis
+        from redis.backoff import ExponentialBackoff
+        from redis.retry import Retry
+        from redis.exceptions import ConnectionError, TimeoutError
+        
         cfg = get_agent_config()
         self._ttl = ttl_seconds or cfg.session_ttl_seconds
         self._prefix = cfg.redis_key_prefix
@@ -125,6 +129,10 @@ class RedisSessionStore(_DictCompatMixin):
             host=cfg.redis_host, port=cfg.redis_port, db=cfg.redis_db,
             password=cfg.redis_password or None, decode_responses=True,
             socket_connect_timeout=3, socket_timeout=3,
+            # ★ 新增：重试机制
+            retry=Retry(ExponentialBackoff(), 5),
+            retry_on_error=[ConnectionError, TimeoutError],
+            retry_on_timeout=True
         )
         self._client.ping()
 

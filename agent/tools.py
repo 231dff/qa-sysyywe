@@ -7,9 +7,11 @@ import os
 os.environ["LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S"] = "0"
 
 import json
+import re  # ★ Day 1: frontmatter 解析
 import time  # ★ 新增：用于计算耗时
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from pathlib import Path  # ★ Day 1: Skill 目录扫描
 
 from langchain_core.tools import tool
 from tools.registry import search_and_filter_pipeline
@@ -23,6 +25,7 @@ _current_user_id: ContextVar[str] = ContextVar("current_user_id", default="")
 _tool_call_counts: ContextVar[dict] = ContextVar("tool_call_counts", default={})
 _recent_search_queries: ContextVar[list] = ContextVar("recent_search_queries", default=[])
 _agent_depth: ContextVar[int] = ContextVar("agent_depth", default=0)
+_status_bar: ContextVar[dict] = ContextVar("status_bar", default={})  # ★ Day 2
 
 def set_current_user_id(user_id: str) -> None:
     _current_user_id.set(user_id or "")
@@ -34,21 +37,113 @@ def reset_tool_counts() -> None:
     _tool_call_counts.set({})
     _recent_search_queries.set([])
     _agent_depth.set(0)
+    _status_bar.set({})  # ★ Day 2
 
 def _increment_and_get_status(tool_name: str) -> str:
     counts = _tool_call_counts.get()
     counts[tool_name] = counts.get(tool_name, 0) + 1
-    _tool_call_counts.set(counts)
-    stats_str = ", ".join([f"{k}: {v} 次" for k, v in counts.items()])
+
+    sb = _status_bar.get()
     total_calls = sum(counts.values())
+    search_calls = counts.get("search", 0) + counts.get("spawn_search_worker", 0)
+    coverage = min(search_calls, 5)
+    if sb:
+        sb["tool_budget_remaining"] = max(0, 10 - total_calls)
+        sb["evidence_coverage"] = f"{coverage}/5 required dimensions"
+        if coverage >= 5:
+            sb["analysis_stage"] = "drafting"
+
+    stats_str = ", ".join([f"{k}: {v} 次" for k, v in counts.items()])
     warning = " ⚠️ 工具调用过多，请立刻作答！" if total_calls >= 3 else ""
-    return f"\n\n<agent_status>[状态] 工具调用 -> {stats_str}。{warning}</agent_status>"
+    status_json = json.dumps(_status_bar.get(), ensure_ascii=False) if _status_bar.get() else "{}"
+    print(f"[StatusBar] tool={tool_name} {status_json}", flush=True)  # ★ Day 2 验证：临时观测
+    return (
+        f"\n\n<agent_status>\n"
+        f"[状态栏] {status_json}\n"
+        f"[工具统计] {stats_str}{warning}\n"
+        f"</agent_status>"
+    )
+
+
+# ============================================================
+# ★ Day 2: Agent 状态栏
+# ============================================================
+def init_status_bar(
+    analysis_stage: str = "retrieval",
+    report_period: str = "unknown",
+    tool_budget_remaining: int = 10,
+    evidence_coverage: str = "0/5 required dimensions",
+    reviewer_role: str = "analyst",
+    intent: str = "general",  # ★ Day 3
+) -> None:
+    _status_bar.set({
+        "analysis_stage": analysis_stage,
+        "report_period": report_period,
+        "tool_budget_remaining": tool_budget_remaining,
+        "evidence_coverage": evidence_coverage,
+        "reviewer_role": reviewer_role,
+        "intent": intent,  # ★ Day 3
+    })
+
+
+def get_status_bar() -> dict:
+    return dict(_status_bar.get())
+
+
+# ============================================================
+# ★ Day 1: Skill 加载器
+# ============================================================
+_SKILLS_DIR = Path(__file__).parent / "skills"
+_FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.DOTALL)
+
+
+def _parse_frontmatter(text: str) -> tuple[dict, str]:
+    m = _FRONTMATTER_RE.match(text)
+    if not m:
+        return {}, text
+    meta = {}
+    for line in m.group(1).splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            meta[k.strip()] = v.strip()
+    return meta, m.group(2)
+
+
+def list_skills() -> list[dict]:
+    if not _SKILLS_DIR.exists():
+        return []
+    out = []
+    for p in sorted(_SKILLS_DIR.glob("*/SKILL.md")):
+        try:
+            meta, _ = _parse_frontmatter(p.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if meta.get("name") and meta.get("description"):
+            out.append({
+                "name": meta["name"],
+                "description": meta["description"],
+                "path": str(p),
+            })
+    return out
+
+
+@tool
+async def load_skill(name: str) -> str:
+    """加载指定 Skill 的完整说明（body）。当系统提示词的 Skill 清单中有匹配项、且当前任务需要该领域方法时调用。"""
+    p = _SKILLS_DIR / name / "SKILL.md"
+    if not p.exists():
+        return f"Error: Skill '{name}' 不存在。可用 Skill 见系统提示词中的清单。"
+    try:
+        _, body = _parse_frontmatter(p.read_text(encoding="utf-8"))
+    except OSError as e:
+        return f"Error: 读取 Skill '{name}' 失败: {e}"
+    print(f"[Skill] loaded: {name} ({len(body)} chars)", flush=True)
+    return body + _increment_and_get_status("load_skill")
 
 
 @tool
 async def spawn_search_worker(query: str) -> str:
     """委派检索任务。极速模式下，直接将其降级为单次快速搜索，避免耗时。"""
-    # 为了防止套娃，直接调用底层快速搜索，不再单独起一个 LangGraph
     return await search.ainvoke({"query": query})
 
 
@@ -89,11 +184,10 @@ async def search(query: str, search_depth: str = "advanced", max_results: int = 
     recent = _recent_search_queries.get()
     if recent.count(query) >= 1:
         return f"Error: 你已经搜索过 '{query}' 了，请直接基于已有结果作答。"
-    
+
     recent.append(query)
     _recent_search_queries.set(recent)
 
-    # ★ 新增：记录搜索耗时与状态
     start_time = time.perf_counter()
     try:
         _, fragments = await search_and_filter_pipeline(
@@ -163,13 +257,11 @@ async def graph_search(query: str, top_k: int = 5, max_hops: int = 2) -> str:
         return json.dumps({"summary": "（知识图谱不可用）", "paths": [], "sources": []}, ensure_ascii=False)
 
     idx = get_structured_index()
-    
-    # ★ 新增：记录图谱检索耗时
     start_time = time.perf_counter()
     result = idx.search(query, top_k=min(max(top_k, 1), 10), max_hops=min(max(max_hops, 1), 3))
     duration = time.perf_counter() - start_time
     record_graph_search(duration)
-    
+
     docs = result.get("docs", [])
     paths_text = idx.kg.format_paths(result.get("paths", [])) if hasattr(idx, "kg") else ""
 

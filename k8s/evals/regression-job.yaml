@@ -1,0 +1,26 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: reflow-regression-job
+  namespace: agent-platform
+spec:
+  template:
+    spec:
+      containers:
+        - name: regression
+          image: qa-sysyywe:local
+          imagePullPolicy: Never
+          command: ["pytest", "tests/test_reflow_eval.py", "-v"]
+          envFrom:
+            - configMapRef:
+                name: qa-sysyywe-config
+            - secretRef:
+                name: qa-sysyywe-secret
+          volumeMounts:
+            - name: evals-data
+              mountPath: /app/evals/datasets
+      restartPolicy: Never
+      volumes:
+        - name: evals-data
+          persistentVolumeClaim:
+            claimName: evals-data-pvc
