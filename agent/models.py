@@ -58,6 +58,8 @@ class Source(BaseModel):
     url: str
     title: str
     snippet: str = Field(default="")
+    evidence_id: str = Field(default="")
+    period: str = Field(default="")
 
 
 class GeneratedAnswer(BaseModel):
@@ -68,6 +70,14 @@ class GeneratedAnswer(BaseModel):
     is_fallback: bool = False
     tokens_used: int = 0
     latency_ms: float = 0.0
+    run_id: str = ""
+    intent: str = "general"
+    confidence_level: str = "medium"
+    red_line_triggered: bool = False
+    deferred: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    traceability_rate: float = 1.0
+    evidence_items: list[dict] = Field(default_factory=list)
 
 
 # ============================================================

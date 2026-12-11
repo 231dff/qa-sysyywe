@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from "react";
-import type { ChatMessage, UserSettings, SessionSummary, ChatRequest, SourceInfo, DoneEvent } from "../lib/types";
+import type { ChatMessage, UserSettings, SessionSummary, ChatRequest, SourceInfo, DoneEvent, MetaUpdateEvent, EvidenceItem } from "../lib/types";
 import { generateSessionId, getOrCreateUserId, getSession, deleteSession as apiDeleteSession } from "../lib/api";
 
 const SSE_BASE = process.env.NEXT_PUBLIC_BACKEND_URL ?? "";
@@ -13,6 +13,8 @@ export interface SessionSSEState {
   tokens: string;
   sources: SourceInfo[];
   meta: DoneEvent | null;
+  metaUpdate: MetaUpdateEvent | null;
+  evidenceItems: EvidenceItem[];
   error: string | null;
   progressMessage: string | null;
   reasoningText: string;
@@ -23,7 +25,7 @@ export interface SessionSSEState {
 }
 
 const DEFAULT_SSE_STATE: SessionSSEState = {
-  status: "idle", tokens: "", sources: [], meta: null, error: null, progressMessage: null,
+  status: "idle", tokens: "", sources: [], meta: null, metaUpdate: null, evidenceItems: [], error: null, progressMessage: null,
   reasoningText: "", reasoningDuration: 0, thinkingStartTime: null, isThinking: false,
   actions: [],
 };
@@ -329,11 +331,19 @@ export default function ChatProvider({
             content: sse.tokens, sources: sse.sources,
             meta: sse.meta ? {
               confidence: sse.meta.confidence,
+              confidence_level: sse.meta.confidence_level || sse.metaUpdate?.confidence_level,
               latency_ms: sse.meta.latency_ms,
               tokens_used: sse.meta.tokens_used,
               is_fallback: sse.meta.is_fallback,
               trace_id: sse.meta.trace_id,
+              run_id: sse.meta.run_id || sse.metaUpdate?.run_id,
+              red_line_triggered: sse.meta.red_line_triggered || sse.metaUpdate?.red_line_triggered,
+              deferred: sse.meta.deferred || sse.metaUpdate?.deferred,
+              traceability_rate: sse.meta.traceability_rate ?? sse.metaUpdate?.traceability_rate,
             } : undefined,
+            metaUpdate: sse.metaUpdate,
+            evidenceItems: sse.evidenceItems.length > 0 ? sse.evidenceItems : sse.metaUpdate?.evidence_items,
+            runId: sse.meta?.run_id || sse.metaUpdate?.run_id,
             reasoningText: sse.reasoningText, reasoningDuration: sse.reasoningDuration,
             actions: sse.actions,
             message_id: sse.meta?.message_id,
@@ -447,6 +457,11 @@ function handleSSEEvent(
         };
       }
       case "heartbeat": return prev;
+      case "meta_update": {
+        const mu = data as unknown as MetaUpdateEvent;
+        const evItems = Array.isArray(mu.evidence_items) ? mu.evidence_items : state.evidenceItems;
+        return { ...prev, [sid]: { ...state, metaUpdate: mu, evidenceItems: evItems } };
+      }
       case "sources": return { ...prev, [sid]: { ...state, sources: data.sources as SourceInfo[] } };
       case "done": return { ...prev, [sid]: { ...state, meta: data as unknown as DoneEvent } };
       case "error": return { ...prev, [sid]: { ...state, status: "error", error: data.message as string } };

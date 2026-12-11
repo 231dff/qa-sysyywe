@@ -33,17 +33,63 @@ export interface ProgressEvent {
 }
 
 export interface TokenEvent { text: string; }
-export interface SourceInfo { url: string; title: string; snippet: string; }
+export interface SourceInfo {
+  url: string;
+  title: string;
+  snippet: string;
+  evidence_id?: string;
+  period?: string;
+}
 export interface SourcesEvent { sources: SourceInfo[]; }
+
+export interface EvidenceItem {
+  id: string;
+  source_url: string;
+  doc_id: string;
+  title: string;
+  quote: string;
+  retrieved_at: string;
+  period: string;
+  tool_name: string;
+}
+
+export interface MetaUpdateEvent {
+  run_id?: string;
+  analysis_stage: string;
+  evidence_coverage: string;
+  tool_budget_remaining: number;
+  report_period?: string;
+  intent?: string;
+  confidence_level?: "high" | "medium" | "low";
+  traceability_rate?: number;
+  warnings?: string[];
+  red_line_triggered?: boolean;
+  deferred?: boolean;
+  skill_version?: string;
+  prompt_version?: string;
+  evidence_items?: EvidenceItem[];
+}
+
+export interface ReviewDecision {
+  decision: "approved" | "needs_revision";
+  reviewer: string;
+  comment: string;
+  reviewed_at: number;
+}
 
 export interface DoneEvent {
   confidence: number;
+  confidence_level?: "high" | "medium" | "low";
   latency_ms: number;
   tokens_used: number;
   is_fallback: boolean;
   message_id?: string;
   session_id?: string;
   trace_id?: string;
+  run_id?: string;
+  red_line_triggered?: boolean;
+  deferred?: boolean;
+  traceability_rate?: number;
   cached?: boolean;
 }
 
@@ -51,6 +97,7 @@ export interface ErrorEvent { message: string; code: string; }
 
 export type SSEEvent =
   | { type: "progress"; data: ProgressEvent }
+  | { type: "meta_update"; data: MetaUpdateEvent }
   | { type: "token"; data: TokenEvent }
   | { type: "sources"; data: SourcesEvent }
   | { type: "done"; data: DoneEvent }
@@ -66,11 +113,20 @@ export interface ChatMessage {
   sources?: SourceInfo[];
   meta?: {
     confidence: number;
+    confidence_level?: "high" | "medium" | "low";
     latency_ms: number;
     tokens_used: number;
     is_fallback: boolean;
     trace_id?: string;
+    run_id?: string;
+    red_line_triggered?: boolean;
+    deferred?: boolean;
+    traceability_rate?: number;
   };
+  metaUpdate?: MetaUpdateEvent | null;
+  evidenceItems?: EvidenceItem[];
+  runId?: string;
+  reviewDecision?: ReviewDecision | null;
   reasoningText?: string;
   reasoningDuration?: number;
   isThinking?: boolean;

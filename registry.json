@@ -1,0 +1,58 @@
+{
+  "artifacts": [
+    {
+      "artifact_type": "prompt",
+      "name": "base_system_prompt",
+      "version": "v1",
+      "status": "stable",
+      "content_hash": "8a4f2c9e1d03b712",
+      "created_at": 1765411200.0,
+      "description": "投研/合规研究草稿生成器主系统提示词（含三条输出纪律与证据状态栏）"
+    },
+    {
+      "artifact_type": "skill",
+      "name": "equity-snapshot",
+      "version": "v1",
+      "status": "stable",
+      "content_hash": "3c71b09e4d55a108",
+      "created_at": 1765411200.0,
+      "description": "公司快照研究草稿 Skill（5 维度 + [En] 证据绑定 + deferral_threshold）"
+    },
+    {
+      "artifact_type": "skill",
+      "name": "compliance-check",
+      "version": "v1",
+      "status": "stable",
+      "content_hash": "9f18e23a6c44b219",
+      "created_at": 1765411200.0,
+      "description": "合规初筛 Skill（只做疑似条款标注，不做合规定性）"
+    },
+    {
+      "artifact_type": "skill",
+      "name": "comparison",
+      "version": "v1",
+      "status": "stable",
+      "content_hash": "5d20c47f8a11e304",
+      "created_at": 1765411200.0,
+      "description": "多标的同口径对比 Skill"
+    },
+    {
+      "artifact_type": "skill",
+      "name": "risk-flag",
+      "version": "v1",
+      "status": "stable",
+      "content_hash": "7b64a91d2e88f415",
+      "created_at": 1765411200.0,
+      "description": "风险扫描 Skill（无信源不列项）"
+    },
+    {
+      "artifact_type": "skill",
+      "name": "equity-snapshot",
+      "version": "v2-canary",
+      "status": "canary",
+      "content_hash": "e291d40c8b77a521",
+      "created_at": 1765414800.0,
+      "description": "严格口径与风险校准延迟策略增强候选版本"
+    }
+  ]
+}

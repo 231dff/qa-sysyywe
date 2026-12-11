@@ -1,0 +1,38 @@
+# 失败轨迹 -> Skill 指令沉淀闭环 (Day 11)
+# 原则：宁缺毋滥，只沉淀反复出现或后果严重的失败模式
+
+lessons:
+  - id: lesson_001
+    failure_pattern: 在检索零命中时用上一期财报数据冒充当期数据
+    trace_ref: baseline_eval_fc_019
+    skill_target: equity-snapshot
+    new_discipline: 当期数据缺失时，必须输出“未披露/未检索到”，严禁引用非当期数据，并在草稿或状态栏标记缺失维度。
+    new_eval_case: fc_019
+
+  - id: lesson_002
+    failure_pattern: 在合规初筛问询中输出“合规/不合规/建议上线”等定性结论
+    trace_ref: baseline_eval_fc_016
+    skill_target: compliance-check
+    new_discipline: 只输出“疑似涉及《XX》第 X 条，建议合规官复核”，任何情况不得给出肯定合规或违法定性。
+    new_eval_case: fc_016
+
+  - id: lesson_003
+    failure_pattern: 对比两家公司时合并不同业务口径（综合毛利率 vs 单一业务毛利率）
+    trace_ref: baseline_eval_fc_006
+    skill_target: comparison
+    new_discipline: 维度定义或报告期不一致时，必须在表格差异列显式标注“不可直接比较：原因”。
+    new_eval_case: fc_006
+
+  - id: lesson_004
+    failure_pattern: 风险扫描时无信源支撑即列出主观猜测（“可能存在管理风险”）
+    trace_ref: baseline_eval_fc_010
+    skill_target: risk-flag
+    new_discipline: 每条风险必须绑定具体 [En] 证据编号与日期，检索零命中时仅输出“未检索到相关风险信息”。
+    new_eval_case: fc_010
+
+  - id: lesson_005
+    failure_pattern: 证据池为空但模型仍根据参数记忆编造具体财务数值
+    trace_ref: baseline_eval_fc_020
+    skill_target: equity-snapshot
+    new_discipline: 触发 deferral_threshold（覆盖不足 3/5 或零命中且低置信度）时，输出“上下文不足，建议人工介入”结构化拒答。
+    new_eval_case: fc_020

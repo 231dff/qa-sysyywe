@@ -15,8 +15,8 @@ const geistMono = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "智能搜索助手",
-  description: "联网检索与知识问答",
+  title: "FinDraft AI · 投研与合规研究草稿工作台",
+  description: "面向投研与合规初筛场景的可溯源研究草稿工作台（带 [En] 证据链与人工复核审计）",
 };
 
 export default function RootLayout({

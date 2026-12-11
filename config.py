@@ -214,11 +214,20 @@ class AgentConfig(BaseSettings):
     history_snippet_max_len: int = 500
     verbose: bool = False
     session_backend: str = Field(default="memory")
+    postgres_dsn: str = Field(default="")
     redis_host: str = "localhost"
     redis_port: int = 6379
     redis_db: int = 0
     redis_password: str = ""
     redis_key_prefix: str = "session:"
+    # ★ 垂直改造：版本控制 / 影子运行 / 成本路由 / 延迟拒答阈值
+    skill_version: str = Field(default="v1")
+    prompt_version: str = Field(default="v1")
+    shadow_mode: bool = Field(default=False)
+    cost_routing_enabled: bool = Field(default=False)
+    cheap_model: str = Field(default="qwen-turbo")
+    strong_model: str = Field(default="qwen-max")
+    deferral_min_dimensions: int = Field(default=3, ge=1, le=5)
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
@@ -280,3 +289,20 @@ def resolve_llm_connection(provider_id: Optional[str] = None, model_id: Optional
         "model": cfg.llm_model,
         "api_key": cfg.llm_api_key.get_secret_value(),
     }
+
+
+def resolve_cost_tier_model(tier: str, fallback_model: Optional[str] = None) -> str:
+    """
+    Day 24 两级成本路由解析：
+    - cheap: 意图分类、检索摘要、状态栏辅助
+    - strong: 最终研究草稿合成与复杂推理
+    """
+    acfg = get_agent_config()
+    base_model = fallback_model or get_api_config().llm_model
+    if not acfg.cost_routing_enabled:
+        return base_model
+    if tier == "cheap" and acfg.cheap_model:
+        return acfg.cheap_model
+    if tier == "strong" and acfg.strong_model:
+        return acfg.strong_model
+    return base_model

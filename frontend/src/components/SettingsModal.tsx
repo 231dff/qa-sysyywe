@@ -74,8 +74,8 @@ export default function SettingsModal({ open, onClose }: { open: boolean; onClos
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/70 backdrop-blur-sm transition-colors">
-      <div className="w-[480px] rounded-xl bg-white dark:bg-[#2a2a2d] p-6 shadow-xl max-h-[90vh] overflow-y-auto transition-colors border border-transparent dark:border-gray-700">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/75 backdrop-blur-sm transition-colors">
+      <div className="w-[480px] rounded-2xl bg-white dark:bg-[#141B29] p-6 shadow-2xl max-h-[90vh] overflow-y-auto transition-colors border border-slate-200 dark:border-white/[0.1]">
         <h2 className="mb-4 text-lg font-bold text-gray-800 dark:text-gray-100 transition-colors">
           自定义大模型与工具设置
         </h2>

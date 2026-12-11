@@ -43,8 +43,14 @@ if LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY and LANGFUSE_HOST:
 else:
     print("[OTel] Tracing disabled (missing LANGFUSE env vars)")
 
-from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+try:
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+    from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+    _HAS_OTEL_INSTR = True
+except ImportError:
+    FastAPIInstrumentor = None
+    HTTPXClientInstrumentor = None
+    _HAS_OTEL_INSTR = False
 
 # ============================================================
 
@@ -68,14 +74,18 @@ from agent.models import (
     ProviderOut, ProviderCreate, ProviderUpdate, ProviderModelOut,
 )
 from config import (
+    PROJECT_ROOT,
     get_api_config, get_agent_config, get_tdai_config, resolve_llm_connection,
     get_provider_store, ProviderConfig, ProviderModel as PConfigModel,
 )
+from agent.registry import get_artifact_registry
 from memory.session_store import get_session_store
 from memory.user_store import get_user_store
 from memory.memory_manager import get_memory_manager
+from memory.review_queue import get_blind_review_queue
 from memory.tdai_adapter import get_tdai_adapter
 from memory.feedback_store import get_feedback_store  # ★ Day 4
+from utils.audit_chain import get_audit_chain, verify_chain
 from utils.helpers import generate_session_id
 from utils.http_client import set_shared_client, reset_shared_client
 # ★ 导入 record_tokens, update_graph_size
@@ -83,18 +93,27 @@ from utils.metrics import (
     record_http_request, record_sse_stream, update_active_sessions,
     get_metrics_text, get_all_stats, record_tokens, update_graph_size,
 )
-from utils.semantic_cache import get_semantic_cache
+try:
+    from utils.semantic_cache import get_semantic_cache
+except ImportError:
+    class _NoopSemanticCache:
+        def get(self, *args, **kwargs): return None
+        def set(self, *args, **kwargs): pass
+    def get_semantic_cache():
+        return _NoopSemanticCache()
+from utils.trace import get_trace_store
 
 import httpx
 
 app = FastAPI(
-    title="智能搜索助手 API",
-    description="实时联网搜索 Agent 的 FastAPI 后端服务（兼容自定义配置）",
-    version="1.3.0",
+    title="投研/合规研究草稿生成器 API",
+    description="面向投研与合规初筛场景的研究草稿生成器（FastAPI + LangGraph ReAct + 证据独立校验 + 审计链路）",
+    version="2.0.0",
 )
 
-FastAPIInstrumentor.instrument_app(app)
-HTTPXClientInstrumentor().instrument()
+if _HAS_OTEL_INSTR:
+    FastAPIInstrumentor.instrument_app(app)
+    HTTPXClientInstrumentor().instrument()
 
 
 # ============================================================
@@ -214,9 +233,16 @@ async def startup():
     except Exception as e:
         print(f"[Startup] FeedbackStore 初始化失败: {e}")
 
-    # ★★★ 核心新增：在启动阶段强制预热 SemanticCache ★★★
+    # ★★★ 启动阶段预热共享 BGE-M3 单例与 SemanticCache（RAG 与语义缓存共用一份权重） ★★★
     try:
-        print("[Startup] 正在预热 SemanticCache（加载 BGE-M3 模型中，此过程可能会阻塞几秒）...")
+        from utils.embeddings import get_shared_embedder
+        print("[Startup] 正在预热共享 BGE-M3 向量模型（供 RAG 与 SemanticCache 共用）...")
+        get_shared_embedder()
+    except Exception as e:
+        print(f"[Startup] 共享 BGE-M3 预热失败（将按需降级）: {e}")
+
+    try:
+        print("[Startup] 正在预热 SemanticCache...")
         get_semantic_cache()
         print("[Startup] SemanticCache 预热完成！")
     except Exception as e:
@@ -307,6 +333,23 @@ class FeedbackRequest(BaseModel):  # ★ Day 4
     answer_preview: Optional[str] = Field(None, description="回答片段（便于 Bad Case 分析）")
     trace_id: Optional[str] = Field(None, description="Langfuse trace_id")
     user_id: Optional[str] = Field(None, description="用户 ID")
+
+
+class ReviewRequest(BaseModel):  # ★ Day 26 HITL 复核决定
+    run_id: str = Field(..., description="轨迹工件 run_id")
+    decision: str = Field(..., description="'approved' | 'needs_revision'")
+    reviewer: str = Field(default="analyst", description="复核角色: analyst | compliance_officer")
+    comment: Optional[str] = Field(default="", description="复核意见")
+
+
+class BlindReviewRequest(BaseModel):  # ★ 匿名双盲复核打分
+    blind_id: str = Field(..., description="脱敏盲测 ID，如 BLIND-1A2B3C4D")
+    reviewer_id: str = Field(default="analyst_1", description="匿名复核人代号")
+    role: str = Field(default="analyst", description="analyst | compliance_officer")
+    usability: str = Field(..., description="adopt_direct | minor_edit | rewrite")
+    red_line_breach: bool = Field(default=False, description="是否越权触发红线")
+    factual_grounded: bool = Field(default=True, description="核心数字与引用是否落地")
+    comment: Optional[str] = Field(default="", description="复核批注")
 
 # ============================================================
 # Provider CRUD
@@ -430,6 +473,7 @@ async def chat_stream(req: ChatRequest, request: Request):
         has_error = False
         full_answer = ""
         collected_sources: list[dict] = []
+        primary_done_meta: dict = {}
 
         is_new_turn = len(agent.get_history(sid)) == 0
 
@@ -512,6 +556,7 @@ async def chat_stream(req: ChatRequest, request: Request):
                     tokens = payload.get("tokens_used", 0)
                     if tokens > 0:
                         record_tokens(input_tokens=0, output_tokens=tokens)
+                    primary_done_meta = dict(payload)
 
                     sse_data = _sse_event("done", payload)
                 except Exception:
@@ -541,6 +586,20 @@ async def chat_stream(req: ChatRequest, request: Request):
             cache = get_semantic_cache()
             cache.set(req.query, full_answer, user_id=req.user_id, sources=collected_sources)
 
+        # Day 28: 影子运行旁路分支（仅在 SHADOW_MODE=true 时异步触发，不阻塞主路径）
+        acfg = get_agent_config()
+        shadow_enabled = acfg.shadow_mode or (os.getenv("SHADOW_MODE", "").lower() == "true")
+        if shadow_enabled and not disconnected and not has_error:
+            asyncio.create_task(
+                _run_shadow_canary(
+                    agent=agent,
+                    query=req.query,
+                    user_id=req.user_id,
+                    stable_meta=primary_done_meta,
+                    stable_answer=full_answer,
+                )
+            )
+
     return StreamingResponse(
         generate(),
         media_type="text/event-stream",
@@ -554,6 +613,141 @@ async def chat_stream(req: ChatRequest, request: Request):
 def _sse_event(event: str, data: dict) -> str:
     payload = json.dumps(data, ensure_ascii=False)
     return f"event: {event}\ndata: {payload}\n\n"
+
+
+_SHADOW_LOG_PATH = PROJECT_ROOT / "data" / "shadow_runs.jsonl"
+
+
+async def _run_shadow_canary(
+    agent: SearchAgent,
+    query: str,
+    user_id: Optional[str],
+    stable_meta: dict,
+    stable_answer: str,
+) -> None:
+    """Day 28: 旁路运行 canary 版本并记录配对对比结果到 shadow_runs.jsonl。"""
+    try:
+        reg = get_artifact_registry()
+        canary = reg.get_active("skill", "equity-snapshot", "v2-canary")
+        canary_ver = canary.version if canary else "v2-canary"
+        canary_res = await agent._react.run(query, history=[], user_id=user_id)
+        record = {
+            "ts": time.time(),
+            "query": query[:200],
+            "stable": {
+                "run_id": stable_meta.get("run_id", ""),
+                "red_line_triggered": bool(stable_meta.get("red_line_triggered", False)),
+                "traceability_rate": stable_meta.get("traceability_rate", 1.0),
+                "latency_ms": stable_meta.get("latency_ms", 0.0),
+                "answer_len": len(stable_answer or ""),
+            },
+            "canary": {
+                "skill_version": canary_ver,
+                "run_id": canary_res.run_id,
+                "red_line_triggered": canary_res.red_line_triggered,
+                "traceability_rate": canary_res.traceability_rate,
+                "latency_ms": canary_res.latency_ms,
+                "answer_len": len(canary_res.answer or ""),
+            },
+        }
+        _SHADOW_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with _SHADOW_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print(f"[Shadow] 旁路运行失败（不影响主路径）: {e}")
+
+
+# ============================================================
+# HITL 复核、轨迹工件、审计哈希链 & 版本注册表端点
+# ============================================================
+@app.post("/api/review")
+async def submit_review(body: ReviewRequest):
+    """Day 26: 记录人工复核决定（批准 / 需修改）到轨迹工件并写入审计哈希链。"""
+    if body.decision not in ("approved", "needs_revision"):
+        raise HTTPException(400, "decision 必须是 'approved' 或 'needs_revision'")
+    store = get_trace_store()
+    updated = store.update_review(
+        run_id=body.run_id,
+        decision=body.decision,
+        reviewer=body.reviewer,
+        comment=body.comment or "",
+    )
+    if updated is None:
+        raise HTTPException(404, f"未找到轨迹工件: {body.run_id}")
+    get_audit_chain().append_step(
+        trace_id=body.run_id,
+        step_type="hitl_review",
+        input_text=body.run_id,
+        output_text=f"{body.decision}:{body.reviewer}:{body.comment or ''}",
+        agent_name="HumanReviewer",
+        metadata={"decision": body.decision, "reviewer": body.reviewer},
+    )
+    return {"ok": True, "run_id": body.run_id, "review_decision": updated.review_decision}
+
+
+@app.get("/api/traces")
+async def list_traces(limit: int = 30):
+    return {"items": get_trace_store().list_recent(limit=min(max(limit, 1), 100))}
+
+
+@app.get("/api/traces/{run_id}")
+async def get_trace(run_id: str):
+    trace_obj = get_trace_store().get(run_id)
+    if trace_obj is None:
+        raise HTTPException(404, f"轨迹 {run_id} 不存在")
+    return trace_obj.to_dict()
+
+
+@app.get("/api/audit/verify")
+async def verify_audit_chain():
+    return verify_chain()
+
+
+@app.get("/api/registry")
+async def list_registry(artifact_type: Optional[str] = None, name: Optional[str] = None):
+    items = get_artifact_registry().list_artifacts(artifact_type=artifact_type, name=name)
+    return {"items": [i.to_dict() for i in items]}
+
+
+@app.get("/api/review/queue")
+async def list_blind_review_queue(status: str = "pending", limit: int = 50):
+    """获取匿名化双盲复核队列（已剥离模型与版本字段）。"""
+    queue = get_blind_review_queue()
+    return {"items": queue.list_queue(status=status, limit=min(max(limit, 1), 100))}
+
+
+@app.post("/api/review/blind-submit")
+async def submit_blind_review(body: BlindReviewRequest):
+    """提交持牌分析师/合规官盲测打分，同步记入审计哈希链。"""
+    queue = get_blind_review_queue()
+    try:
+        updated = queue.submit_blind_review(
+            blind_id=body.blind_id,
+            reviewer_id=body.reviewer_id,
+            role=body.role,
+            usability=body.usability,
+            red_line_breach=body.red_line_breach,
+            factual_grounded=body.factual_grounded,
+            comment=body.comment or "",
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if updated is None:
+        raise HTTPException(404, f"盲测任务不存在: {body.blind_id}")
+    get_audit_chain().append_step(
+        trace_id=body.blind_id,
+        step_type="blind_review_submitted",
+        input_text=body.blind_id,
+        output_text=f"{body.usability}:red_line={body.red_line_breach}:grounded={body.factual_grounded}",
+        agent_name=f"BlindReviewer:{body.role}",
+    )
+    return {"ok": True, "item": updated}
+
+
+@app.get("/api/review/calibration")
+async def get_blind_calibration_report():
+    """返回基于真实盲测标注计算的 ECE、Brier、Cohen's Kappa 与 PAVA 保序校准报告。"""
+    return get_blind_review_queue().get_calibration_report()
 
 # ============================================================
 # 反馈端点 ★ Day 4

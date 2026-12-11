@@ -125,16 +125,24 @@ class StructuredIndex:
         """多跳推理：解析多个实体后查找连通路径"""
         return self.kg.query_paths(terms, max_hops=max_hops, etype=etype)
 
-    def search(self, query: str, top_k: int = 5, max_hops: int = 2, **kwargs) -> dict:
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        max_hops: int = 2,
+        user_id: Optional[str] = None,
+        user_roles: Optional[list[str]] = None,
+        **kwargs,
+    ) -> dict:
         """
-        融合检索：KB 混合检索结果 + 每条结果关联的知识图谱实体 + 多跳路径。
+        融合检索：KB 混合检索结果（含排序前 ACL 过滤）+ 每条结果关联的知识图谱实体 + 多跳路径。
 
         Returns:
             {"docs": [{text, score, metadata, entities: [实体 dict]}...],
              "paths": [多跳路径...]}
         """
         start = time.perf_counter()
-        docs = self.kb.search(query, top_k=top_k, **kwargs)
+        docs = self.kb.search(query, top_k=top_k, user_id=user_id, user_roles=user_roles, **kwargs)
         enriched: list[dict] = []
         seen_entity_ids: set[str] = set()
         entity_names: set[str] = set()

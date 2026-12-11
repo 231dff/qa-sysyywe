@@ -185,6 +185,8 @@ KIND_SECURITY = "security_audit"
 KIND_QUALITY = "quality"
 KIND_MEMORY = "memory"
 KIND_GOLDEN_E2E = "golden_e2e"  # ★ Day 3 新增：黄金集黑盒 E2E
+KIND_FIN_COMPLIANCE = "fin_compliance"  # ★ 垂直投研/合规红线与证据校验套件
+KIND_FINANCEBENCH = "financebench"      # ★ 120 条跨季财报 + 语义多轮护栏压测套件
 
 # kind -> 中文名（报告展示用）
 KIND_LABELS = {
@@ -195,6 +197,8 @@ KIND_LABELS = {
     KIND_QUALITY: "检索质量",
     KIND_MEMORY: "记忆",
     KIND_GOLDEN_E2E: "黄金集 E2E",  # ★ Day 3 新增
+    KIND_FIN_COMPLIANCE: "投研合规",
+    KIND_FINANCEBENCH: "跨季财报压测",
 }
 
 

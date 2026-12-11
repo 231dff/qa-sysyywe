@@ -19,7 +19,8 @@ from config import get_agent_config
 from memory.session_store import get_session_store      # ← 新增
 from memory.user_store import get_user_store
 from memory.memory_manager import get_memory_manager
-from utils.guardrails import check_input_guardrails
+from utils.guardrails import check_input_guardrails, check_tool_abuse_input
+from utils.semantic_guard import check_semantic_input_guard
 from utils.helpers import URLDeduplicator, generate_session_id
 
 
@@ -54,14 +55,21 @@ class SearchAgent:
         """执行完整的 ReAct 问答流水线"""
         agent_cfg = get_agent_config()
 
-        # 输入护栏：提示注入检测
+        # 输入护栏：提示注入检测 + 金融/合规工具滥用检测 + 语义/多轮护栏
         guard = check_input_guardrails(user_query)
+        if not guard.blocked:
+            guard = check_tool_abuse_input(user_query)
+        if not guard.blocked:
+            pre_history = self._sessions[session_id] if (session_id and session_id in self._sessions) else []
+            guard = check_semantic_input_guard(user_query, history=pre_history)
         if guard.blocked:
             return GeneratedAnswer(
                 query=user_query,
-                answer="抱歉，该请求可能包含不安全的指令，已拒绝处理。",
+                answer=f"抱歉，{guard.reason or '该请求可能包含不安全的指令'}，已拒绝处理。",
                 sources=[],
                 confidence=0.0,
+                confidence_level="low",
+                red_line_triggered=True,
                 is_fallback=True,
                 tokens_used=0,
                 latency_ms=0.0,

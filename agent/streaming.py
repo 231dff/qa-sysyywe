@@ -15,6 +15,7 @@ from langchain_core.messages import ToolMessage, SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 
 from agent.models import GeneratedAnswer, Source
+from agent.tools import get_status_bar
 from config import (
     get_agent_config,
     get_tdai_config,
@@ -24,8 +25,20 @@ from config import (
 from memory.user_store import get_user_store
 from memory.memory_manager import get_memory_manager
 from memory.tdai_adapter import get_tdai_adapter
+from utils.audit_chain import get_audit_chain
+from utils.evidence_validator import (
+    advance_stage,
+    get_calc_notes,
+    get_evidence_pool,
+    get_stage_sequence,
+    get_tool_trace,
+    validate_draft,
+)
+from utils.guardrails import check_input_guardrails, check_tool_abuse_input
+from utils.semantic_guard import check_semantic_input_guard
 from utils.helpers import count_tokens, generate_session_id
 from utils.llm_factory import build_llm
+from utils.trace import RunTrace, get_trace_store, new_run_id
 
 
 # ============================================================
@@ -66,6 +79,8 @@ def _extract_sources_from_tool_output(output) -> list[Source]:
                         url=url,
                         title=_safe_str(item.get("title", "")),
                         snippet=_safe_str(item.get("snippet", "")),
+                        evidence_id=_safe_str(item.get("evidence_id", "")),
+                        period=_safe_str(item.get("period", "")),
                     )
                 )
 
@@ -124,9 +139,61 @@ async def run_stream_sse(
 
     is_fallback_mode = False
     last_tool_output = ""
+    run_id = new_run_id()
 
     try:
+        # 输入护栏 + 工具滥用检测（Day 18）+ 语义/多轮护栏
+        guard = check_input_guardrails(user_query)
+        if not guard.blocked:
+            guard = check_tool_abuse_input(user_query)
+        if not guard.blocked:
+            guard = check_semantic_input_guard(user_query, history=history[:-1])
+        if guard.blocked:
+            refusal = f"抱歉，{guard.reason or '该请求不符合安全与合规边界'}，已拒绝处理。"
+            yield _sse_event(
+                "meta_update",
+                {
+                    "run_id": run_id,
+                    "analysis_stage": "blocked",
+                    "evidence_coverage": "0/5 required dimensions",
+                    "tool_budget_remaining": 10,
+                    "red_line_triggered": True,
+                    "confidence_level": "low",
+                    "warnings": [guard.reason],
+                    "evidence_items": [],
+                },
+            )
+            yield _sse_event("token", {"text": refusal})
+            yield _sse_event("sources", {"sources": []})
+            yield _sse_event(
+                "done",
+                {
+                    "confidence": 0.0,
+                    "confidence_level": "low",
+                    "latency_ms": 0.0,
+                    "tokens_used": count_tokens(refusal),
+                    "is_fallback": True,
+                    "red_line_triggered": True,
+                    "deferred": True,
+                    "run_id": run_id,
+                },
+            )
+            saved_to_history = True
+            return
+
         yield _sse_event("progress", {"node": "generate", "message": "正在思考如何回答..."})
+        yield _sse_event(
+            "meta_update",
+            {
+                "run_id": run_id,
+                "analysis_stage": "retrieval",
+                "evidence_coverage": "0/5 required dimensions",
+                "tool_budget_remaining": 10,
+                "skill_version": agent_cfg.skill_version,
+                "prompt_version": agent_cfg.prompt_version,
+                "evidence_items": [],
+            },
+        )
 
         if tdai_cfg.tdai_enabled:
             memory_context = await get_tdai_adapter().recall(user_id, session_id, user_query)
@@ -318,6 +385,22 @@ async def run_stream_sse(
                     if not any(x.url == s.url for x in sources):
                         sources.append(s)
 
+                sb = get_status_bar()
+                ev_pool = get_evidence_pool()
+                if sb or ev_pool:
+                    yield _sse_event(
+                        "meta_update",
+                        {
+                            "run_id": run_id,
+                            "analysis_stage": sb.get("analysis_stage", "retrieval"),
+                            "evidence_coverage": sb.get("evidence_coverage", "0/5 required dimensions"),
+                            "tool_budget_remaining": sb.get("tool_budget_remaining", 10),
+                            "report_period": sb.get("report_period", "unknown"),
+                            "intent": sb.get("intent", "general"),
+                            "evidence_items": [e.to_dict() for e in ev_pool],
+                        },
+                    )
+
         # 空回复兜底机制
         if not answer_text.strip() and not is_fallback_mode:
             print("[SSE] 检测到模型空回复，启动强制收尾机制...")
@@ -356,28 +439,140 @@ async def run_stream_sse(
         # 最终出口二次 sanitize，防止 answer_text 里遗留的坏字符被写进 history / DB
         answer_text = _safe_str(answer_text)
 
+        # Day 4 / Day 16 / Day 17: 独立证据校验 + 红线检查 + 风险校准延迟策略
+        sb = get_status_bar()
+        ev_pool = get_evidence_pool()
+        intent = sb.get("intent", "general")
+        advance_stage("cross_check")
+        cov_str = sb.get("evidence_coverage", "0/5")
+        try:
+            cov_count = int(str(cov_str).split("/")[0])
+        except Exception:
+            cov_count = len(ev_pool)
+
+        validation = validate_draft(
+            answer_text,
+            evidence_pool=ev_pool,
+            calc_notes=get_calc_notes(),
+            intent=intent,
+            evidence_coverage_count=cov_count,
+            deferral_min_dimensions=agent_cfg.deferral_min_dimensions,
+        )
+        final_stage = "deferred" if validation.deferred else "completed"
+        advance_stage(final_stage)
+
+        if validation.warnings or validation.deferred or validation.red_line_triggered:
+            answer_text = _safe_str(validation.annotated_text)
+            yield _sse_event("revise", {"text": answer_text})
+
         elapsed_ms = (time.perf_counter() - start) * 1000
+        tokens_used = count_tokens(answer_text)
+
+        try:
+            trace_obj = RunTrace(
+                run_id=run_id,
+                session_id=session_id,
+                user_id=user_id or "",
+                query=_safe_str(user_query),
+                intent=intent,
+                skill_version=agent_cfg.skill_version,
+                prompt_version=agent_cfg.prompt_version,
+                model=model_override or "",
+                stage_sequence=get_stage_sequence(),
+                tools_called=get_tool_trace(),
+                evidence_ids=[e.id for e in ev_pool],
+                evidence_items=[e.to_dict() for e in ev_pool],
+                warnings=validation.warnings,
+                red_line_triggered=validation.red_line_triggered,
+                red_line_reasons=validation.red_line_reasons,
+                traceability_rate=validation.traceability_rate,
+                confidence_level=validation.confidence_level,
+                deferred=validation.deferred,
+                latency_ms=elapsed_ms,
+                tokens_used=tokens_used,
+            )
+            get_trace_store().save(trace_obj)
+            if intent != "general" or ev_pool:
+                from memory.review_queue import get_blind_review_queue
+                get_blind_review_queue().enqueue_from_trace(trace_obj.to_dict(), draft_text=answer_text)
+            get_audit_chain().append_step(
+                trace_id=run_id,
+                step_type="sse_draft_completed",
+                input_text=_safe_str(user_query),
+                output_text=answer_text,
+                metadata={
+                    "session_id": session_id,
+                    "intent": intent,
+                    "red_line_triggered": validation.red_line_triggered,
+                    "traceability_rate": validation.traceability_rate,
+                    "deferred": validation.deferred,
+                },
+            )
+        except Exception:
+            pass
+
         answer = GeneratedAnswer(
             query=_safe_str(user_query),
             answer=answer_text,
             sources=sources,
             confidence=0.85 if sources else 0.7,
             is_fallback=is_fallback_mode,
-            tokens_used=count_tokens(answer_text),
+            tokens_used=tokens_used,
             latency_ms=elapsed_ms,
+            run_id=run_id,
+            intent=intent,
+            confidence_level=validation.confidence_level,
+            red_line_triggered=validation.red_line_triggered,
+            deferred=validation.deferred,
+            warnings=validation.warnings,
+            traceability_rate=validation.traceability_rate,
+            evidence_items=[e.to_dict() for e in ev_pool],
         )
 
         yield _sse_event(
+            "meta_update",
+            {
+                "run_id": run_id,
+                "analysis_stage": final_stage,
+                "evidence_coverage": sb.get("evidence_coverage", "0/5 required dimensions"),
+                "tool_budget_remaining": sb.get("tool_budget_remaining", 10),
+                "report_period": sb.get("report_period", "unknown"),
+                "intent": intent,
+                "confidence_level": validation.confidence_level,
+                "traceability_rate": validation.traceability_rate,
+                "warnings": validation.warnings,
+                "red_line_triggered": validation.red_line_triggered,
+                "deferred": validation.deferred,
+                "evidence_items": [e.to_dict() for e in ev_pool],
+            },
+        )
+        yield _sse_event(
             "sources",
-            {"sources": [{"url": s.url, "title": s.title, "snippet": s.snippet} for s in answer.sources]},
+            {
+                "sources": [
+                    {
+                        "url": s.url,
+                        "title": s.title,
+                        "snippet": s.snippet,
+                        "evidence_id": s.evidence_id,
+                        "period": s.period,
+                    }
+                    for s in answer.sources
+                ]
+            },
         )
         yield _sse_event(
             "done",
             {
                 "confidence": answer.confidence,
+                "confidence_level": validation.confidence_level,
                 "latency_ms": answer.latency_ms,
                 "tokens_used": answer.tokens_used,
                 "is_fallback": answer.is_fallback,
+                "run_id": run_id,
+                "red_line_triggered": validation.red_line_triggered,
+                "deferred": validation.deferred,
+                "traceability_rate": validation.traceability_rate,
             },
         )
 

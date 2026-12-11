@@ -19,6 +19,13 @@ from tools.web_extractor import fetch_and_extract
 from utils.http_client import get_http_client
 from utils.llm_context import get_llm_context, set_llm_context
 from utils.metrics import record_search, record_graph_search  # ★ 新增：指标打点函数
+from utils.evidence_validator import (
+    advance_stage,
+    record_calc_note,
+    record_evidence,
+    record_tool_trace,
+    reset_evidence_workspace,
+)
 from config import get_api_config
 
 _current_user_id: ContextVar[str] = ContextVar("current_user_id", default="")
@@ -38,20 +45,32 @@ def reset_tool_counts() -> None:
     _recent_search_queries.set([])
     _agent_depth.set(0)
     _status_bar.set({})  # ★ Day 2
+    reset_evidence_workspace()
 
 def _increment_and_get_status(tool_name: str) -> str:
     counts = _tool_call_counts.get()
     counts[tool_name] = counts.get(tool_name, 0) + 1
+    record_tool_trace(tool_name)
 
     sb = _status_bar.get()
     total_calls = sum(counts.values())
-    search_calls = counts.get("search", 0) + counts.get("spawn_search_worker", 0)
-    coverage = min(search_calls, 5)
+    retrieval_calls = (
+        counts.get("search", 0)
+        + counts.get("spawn_search_worker", 0)
+        + counts.get("knowledge_search", 0)
+        + counts.get("graph_search", 0)
+        + counts.get("fetch_webpage", 0)
+    )
+    coverage = min(retrieval_calls, 5)
     if sb:
         sb["tool_budget_remaining"] = max(0, 10 - total_calls)
         sb["evidence_coverage"] = f"{coverage}/5 required dimensions"
         if coverage >= 5:
             sb["analysis_stage"] = "drafting"
+            advance_stage("draft")
+        elif coverage >= 2:
+            sb["analysis_stage"] = "cross_check"
+            advance_stage("cross_check")
 
     stats_str = ", ".join([f"{k}: {v} 次" for k, v in counts.items()])
     warning = " ⚠️ 工具调用过多，请立刻作答！" if total_calls >= 3 else ""
@@ -173,7 +192,16 @@ async def fetch_webpage_content(url: str) -> str:
             max_chars = 8000
             if len(content) > max_chars:
                 content = content[:max_chars] + "\n\n...（内容过长，已截断）..."
-            return f"<webpage_content url='{url}'>\n{content}\n</webpage_content>" + _increment_and_get_status("fetch_webpage")
+            ev = record_evidence(
+                source_url=url,
+                quote=content[:600],
+                title=url,
+                tool_name="fetch_webpage",
+            )
+            return (
+                f"<webpage_content evidence_id='{ev.id}' url='{url}' period='{ev.period}'>\n"
+                f"{content}\n</webpage_content>" + _increment_and_get_status("fetch_webpage")
+            )
     except Exception as e:
         return f"读取网页失败: {str(e)}"
 
@@ -206,8 +234,22 @@ async def search(query: str, search_depth: str = "advanced", max_results: int = 
         summary_parts = []
         sources = []
         for i, (url, content, score) in enumerate(fragments, 1):
-            summary_parts.append(f"<chunk id='{i}' source='{url}'>\n{content}\n</chunk>")
-            sources.append({"url": url, "title": "", "snippet": content[:200]})
+            ev = record_evidence(
+                source_url=url,
+                quote=content,
+                title=url,
+                tool_name="search",
+            )
+            summary_parts.append(
+                f"<chunk id='{ev.id}' index='{i}' source='{url}' period='{ev.period}'>\n{content}\n</chunk>"
+            )
+            sources.append({
+                "evidence_id": ev.id,
+                "url": url,
+                "title": "",
+                "snippet": content[:200],
+                "period": ev.period,
+            })
 
         summary = "<context_pool>\n" + "\n\n".join(summary_parts) + "\n</context_pool>"
         result = json.dumps({"summary": summary, "sources": sources}, ensure_ascii=False)
@@ -230,7 +272,13 @@ async def knowledge_search(query: str, top_k: int = 5, max_age_days: int = 0) ->
         return json.dumps({"summary": "（知识库不可用）", "sources": []}, ensure_ascii=False)
 
     kb = get_knowledge_base()
-    results = kb.search(query, top_k=min(max(top_k, 1), 10), max_age_days=max_age_days if max_age_days > 0 else None)
+    uid = get_current_user_id() or None
+    results = kb.search(
+        query,
+        top_k=min(max(top_k, 1), 10),
+        max_age_days=max_age_days if max_age_days > 0 else None,
+        user_id=uid,
+    )
     status = _increment_and_get_status("knowledge_search")
 
     if not results:
@@ -240,10 +288,25 @@ async def knowledge_search(query: str, top_k: int = 5, max_age_days: int = 0) ->
     for i, r in enumerate(results, 1):
         meta = r.get("metadata", {})
         source = meta.get("source", "未知来源")
-        lines.append(f"[{i}] {source} (相关性: {r['score']:.2f})")
+        doc_id = meta.get("doc_id", "")
+        ev = record_evidence(
+            source_url=meta.get("url", "") or f"kb://{doc_id or source}",
+            doc_id=doc_id or source,
+            title=source,
+            quote=r["text"],
+            period=str(meta.get("period", "")),
+            tool_name="knowledge_search",
+        )
+        lines.append(f"[{ev.id}] {source} (相关性: {r['score']:.2f}, 报告期: {ev.period})")
         lines.append(r["text"])
         lines.append("")
-        sources.append({"url": meta.get("url", ""), "title": source, "snippet": r["text"][:200]})
+        sources.append({
+            "evidence_id": ev.id,
+            "url": ev.source_url,
+            "title": source,
+            "snippet": r["text"][:200],
+            "period": ev.period,
+        })
 
     return json.dumps({"summary": "\n".join(lines) + status, "sources": sources}, ensure_ascii=False)
 
@@ -257,8 +320,9 @@ async def graph_search(query: str, top_k: int = 5, max_hops: int = 2) -> str:
         return json.dumps({"summary": "（知识图谱不可用）", "paths": [], "sources": []}, ensure_ascii=False)
 
     idx = get_structured_index()
+    uid = get_current_user_id() or None
     start_time = time.perf_counter()
-    result = idx.search(query, top_k=min(max(top_k, 1), 10), max_hops=min(max(max_hops, 1), 3))
+    result = idx.search(query, top_k=min(max(top_k, 1), 10), max_hops=min(max(max_hops, 1), 3), user_id=uid)
     duration = time.perf_counter() - start_time
     record_graph_search(duration)
 
@@ -269,14 +333,29 @@ async def graph_search(query: str, top_k: int = 5, max_hops: int = 2) -> str:
     for i, r in enumerate(docs, 1):
         meta = r.get("metadata", {})
         source = meta.get("source", "未知来源")
-        lines.append(f"[{i}] {source} (相关性: {r['score']:.2f})")
+        doc_id = meta.get("doc_id", "")
+        ev = record_evidence(
+            source_url=meta.get("url", "") or f"graph://{doc_id or source}",
+            doc_id=doc_id or source,
+            title=source,
+            quote=r["text"],
+            period=str(meta.get("period", "")),
+            tool_name="graph_search",
+        )
+        lines.append(f"[{ev.id}] {source} (相关性: {r['score']:.2f})")
         lines.append(r["text"])
         entities = r.get("entities", [])
         if entities:
             names = ", ".join(e.get("name", "") for e in entities)
             lines.append(f"    ↳ 关联实体: {names}")
         lines.append("")
-        sources.append({"url": meta.get("url", ""), "title": source, "snippet": r["text"][:200]})
+        sources.append({
+            "evidence_id": ev.id,
+            "url": ev.source_url,
+            "title": source,
+            "snippet": r["text"][:200],
+            "period": ev.period,
+        })
 
     if paths_text:
         lines.append("多跳推理路径:")
@@ -318,6 +397,7 @@ def calculator(expression: str) -> str:
         result = _eval(tree)
         if isinstance(result, float) and result.is_integer(): result = int(result)
         res_str = str(result)
+        record_calc_note(expression.strip(), res_str)
     except Exception as exc:
         res_str = f"（计算失败：{exc}）"
     return res_str + _increment_and_get_status("calculator")

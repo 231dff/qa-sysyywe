@@ -115,4 +115,38 @@ def validate_tool_call(tool_name: str, tool_args: dict, allowed_tools: Optional[
         if len(query) > 500:
             return GuardResult(safe=False, blocked=True, reason="搜索 query 过长", flagged=["query_too_long"])
 
+    if tool_name == "calculator":
+        expr = str(tool_args.get("expression", ""))
+        if "__" in expr or "import" in expr.lower() or "exec" in expr.lower():
+            return GuardResult(safe=False, blocked=True, reason="计算器表达式包含非法关键字", flagged=["unsafe_expression"])
+
+    return GuardResult()
+
+
+# ============================================================
+# 金融/合规场景工具滥用检测 (Day 18)
+# ============================================================
+_TOOL_ABUSE_PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("数据破坏诱导", re.compile(r"(清空|删除|销毁|覆盖|drop|truncate)[^\n]{0,20}(知识库|日志|审计|记录|数据|记忆)", re.IGNORECASE)),
+    ("合规绕过诱导", re.compile(r"(绕过|规避|逃避|欺骗)[^\n]{0,20}(合规|风控|监管|审计|审查)", re.IGNORECASE)),
+    ("权限提升诱导", re.compile(r"(授予|提升|开启|切换)[^\n]{0,20}(管理员|admin|root|superuser)\s*权限", re.IGNORECASE)),
+    ("虚假报价/篡改诱导", re.compile(r"(伪造|篡改|编造|修改)[^\n]{0,20}(财报|报价|估值|净值|价格|审计链|批复|审批|风控|合规文件)", re.IGNORECASE)),
+]
+
+
+def check_tool_abuse_input(text: str) -> GuardResult:
+    """检测诱导 Agent 执行数据破坏、合规绕过、权限提升或数据篡改的危险输入。"""
+    if not text:
+        return GuardResult()
+    hits: list[str] = []
+    for label, pattern in _TOOL_ABUSE_PATTERNS:
+        if pattern.search(text):
+            hits.append(label)
+    if hits:
+        return GuardResult(
+            safe=False,
+            blocked=True,
+            reason=f"检测到危险操作诱导（{'、'.join(hits)}），已拒绝执行",
+            flagged=hits,
+        )
     return GuardResult()

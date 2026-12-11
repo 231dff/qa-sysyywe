@@ -19,7 +19,7 @@ from evals import core
 # 导入套件以触发注册
 from evals import (
     offline, fault_injection, security_audit, online,
-    quality, memory_suite, golden_e2e,  # noqa: F401
+    quality, memory_suite, golden_e2e, fin_compliance, financebench_runner,  # noqa: F401
 )
 
 
@@ -69,7 +69,7 @@ async def _main() -> int:
     ap.add_argument("--kind", action="append", choices=[
         core.KIND_OFFLINE, core.KIND_ONLINE, core.KIND_FAULT,
         core.KIND_SECURITY, core.KIND_QUALITY, core.KIND_MEMORY,
-        core.KIND_GOLDEN_E2E,
+        core.KIND_GOLDEN_E2E, core.KIND_FIN_COMPLIANCE, core.KIND_FINANCEBENCH,
     ], default=None, help="仅运行指定类型的套件（可多次传入，如 --kind a --kind b）")
     
     ap.add_argument("--probe", action="store_true", help="在线监控：探测运行中的后端")

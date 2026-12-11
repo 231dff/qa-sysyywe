@@ -1,8 +1,7 @@
 "use client";
 
-// 智能搜索助手 — 应用入口页面
 import { useEffect, useState } from "react";
-import ChatProvider from "@/providers/ChatProvider";
+import ChatProvider, { useChat } from "@/providers/ChatProvider";
 import Sidebar from "@/components/Sidebar";
 import ChatArea from "@/components/ChatArea";
 import { getConfigDefaults } from "@/lib/api";
@@ -14,14 +13,29 @@ const DEFAULT_SETTINGS: UserSettings = {
   topK: 5,
 };
 
+function WorkspaceShell() {
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const { sendMessage } = useChat();
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-[#F8FAFC] dark:bg-[#0B0F17]">
+      <Sidebar
+        isOpen={isSidebarOpen}
+        onClose={() => setIsSidebarOpen(false)}
+        onQuickPrompt={(prompt) => sendMessage(prompt, { deepThink: false, webSearch: true })}
+      />
+      <ChatArea
+        sidebarOpen={isSidebarOpen}
+        onOpenSidebar={() => setIsSidebarOpen(true)}
+      />
+    </div>
+  );
+}
+
 export default function Home() {
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
   const [loaded, setLoaded] = useState(false);
-  
-  // ★ 新增：控制侧边栏的展开/收起状态（默认展开）
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
-  // 加载服务端默认配置
   useEffect(() => {
     getConfigDefaults()
       .then((cfg) => {
@@ -39,29 +53,15 @@ export default function Home() {
 
   if (!loaded) {
     return (
-      <div className="flex items-center justify-center h-screen text-gray-400">
-        加载中...
+      <div className="flex items-center justify-center h-screen bg-[#F8FAFC] dark:bg-[#0B0F17] text-sm text-slate-400">
+        正在初始化投研工作台...
       </div>
     );
   }
 
   return (
     <ChatProvider settings={settings}>
-      {/* 增加背景色，防止收起侧边栏时露出底部黑边 */}
-      <div className="flex h-screen overflow-hidden bg-[#f9f9f9]">
-        
-        {/* 传递状态和关闭回调 */}
-        <Sidebar 
-          isOpen={isSidebarOpen} 
-          onClose={() => setIsSidebarOpen(false)} 
-        />
-        
-        {/* 传递打开回调，用于在左上角显示汉堡菜单 */}
-        <ChatArea 
-          onOpenSidebar={() => setIsSidebarOpen(true)} 
-        />
-        
-      </div>
+      <WorkspaceShell />
     </ChatProvider>
   );
 }

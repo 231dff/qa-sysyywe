@@ -16,9 +16,9 @@ import redis
 from redis.backoff import ExponentialBackoff
 from redis.retry import Retry
 from redis.exceptions import ConnectionError, TimeoutError
-from sentence_transformers import SentenceTransformer
 
 from config import get_agent_config
+from utils.embeddings import get_shared_embedder, resolve_bge_m3_path
 
 # ── Redis Search 可选依赖 ──
 try:
@@ -67,10 +67,16 @@ class SemanticCache:
         self._prefix = "semantic_cache:"
         self._ttl = ttl_seconds
 
-        # ★ 加载 BGE-M3 模型（首次调用会下载，约 2.3 GB）
-        print(f"[SemanticCache] 正在加载 Embedding 模型: {_BGE_MODEL_NAME} ...")
-        self._embedder = SentenceTransformer(_BGE_MODEL_NAME)
-        print(f"[SemanticCache] Embedding 模型加载完成 (维度={_VECTOR_DIM})")
+        # ★ 复用共享 BGE-M3 单例（与 RAG 共享内存，避免双份加载）
+        model = get_shared_embedder()
+        if model is None:
+            resolved = resolve_bge_m3_path()
+            fallback_path = str(resolved) if resolved else _BGE_MODEL_NAME
+            from sentence_transformers import SentenceTransformer
+            print(f"[SemanticCache] 共享单例不可用，回退直连加载: {fallback_path} ...")
+            model = SentenceTransformer(fallback_path, local_files_only=True)
+        self._embedder = model
+        print(f"[SemanticCache] Embedding 模型就绪 (维度={_VECTOR_DIM})")
 
         self._has_index = self._ensure_index()
 

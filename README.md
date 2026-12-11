@@ -1,442 +1,219 @@
+<div align="center">
+
+# FinDraft AI · 投研与合规研究草稿工作台
+
+**面向投研分析与合规初筛场景的可溯源研究草稿生成器 —— 自主决定检索、动态加载领域 Skill、严格执行 `[En]` 证据独立校验与三层语义红线防护，强制标注“需分析师/合规官复核”。**
+
+[![Python](https://img.shields.io/badge/Python-3.9%E2%80%933.12-3776ab?logo=python&logoColor=white)](requirements.txt)
+[![Next.js](https://img.shields.io/badge/Next.js-16.2-000000?logo=nextdotjs)](frontend/package.json)
+[![LangGraph](https://img.shields.io/badge/LangGraph-ReAct-1c3c3c)](agent/react.py)
+[![Embedding](https://img.shields.io/badge/Embedding-BGE--M3%20(1024d)-0ea5e9)](utils/embeddings.py)
+[![FinanceBench](https://img.shields.io/badge/FinanceBench-121%2F121%20PASS-10b981)](evals/financebench_runner.py)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
+
+[核心特性](#-核心特性) · [系统架构](#-系统架构) · [自主权边界](#-自主权边界) · [评测基准](#-评测基准) · [快速启动](#-快速启动) · [开源对照](#-与高星开源项目对照)
+
+<br/>
+
+<img src="docs/cover-banner.png" width="100%" alt="FinDraft AI Architecture Overview" />
+
+</div>
+
 ---
-AIGC:
-    Label: "1"
-    ContentProducer: 001191110102MACQD9K64018705
-    ProduceID: 1219778990063427_0-data_volume/7654561358939390246-files/所有对话/主对话/qa-sysyywe/qa-sysyywe-feat-structured-index/README.md
-    ReservedCode1: ""
-    ContentPropagator: 001191110102MACQD9K64028705
-    PropagateID: 1219778990063427#1794586751412
-    ReservedCode2: ""
+
+## 为什么不是又一个通用 RAG Demo？
+
+传统搜索问答把网页正文一股脑塞进 Prompt，既容易撑爆上下文，又无法约束“跨期数据混用、无证据编造、越权给出买卖/合规定性”。**FinDraft AI** 围绕金融投研与合规场景做了工程化收敛：
+
+| 痛点 | 常见 RAG Demo | FinDraft AI 的工程解法 |
+|---|---|---|
+| **隐喻与多轮诱导越界** | 仅靠简单关键词或事后免责声明 | **三层护栏**：正则注入/工具滥用拦截 + 共享 `BGE-M3` 对比边界语义护栏 + 3 轮滑动窗口防 Crescendo 渐进诱导 |
+| **写作者自检失真（幻觉）** | 让同一大模型自我检查引用 | **独立校验钩子**：`EvidencePool` 与写作者上下文隔离，纯代码校验 `[En]` 存在性、数字原文一致性与红线违背 |
+| **中文同义改写召回弱** | 依赖字面关键词或轻量哈希 | **共享 `BGE-M3` 1024 维单例**：RAG 与 Redis 语义缓存共用一份权重，弱语义 `hit@3` 提升至 **5/5**，且排序前先做 ACL 过滤 |
+| **缺乏人机协同与审计** | 只有聊天文本框与点赞点踩 | **金融工作台 UI + 哈希链**：右侧 `[En]` 证据抽屉、HITL 批准/修改写回、SHA-256 防篡改审计链与 **匿名双盲复核台（PAVA 校准）** |
+
 ---
-# 智能搜索助手
 
-**面向投研/合规场景的研究草稿生成器。Agent 产出带证据链的分析摘要与风险提示，标注“需分析师/合规官复核”，不直接生成投资建议或合规定性。**
+## 核心特性
 
-**一个会自己决定「要不要搜、搜几次、什么时候停」的问答服务。后端 LangGraph 的 ReAct Agent，前端 Next.js 16，对外只有一条 SSE 流式接口，本地一条命令就能跑起来**
+### 1. 意图路由与领域 Skills 动态加载
+- **防膨胀工具隔离**（[agent/react.py](agent/react.py)）：按请求意图动态绑定 2–4 个白名单工具，例如 `compliance`（合规初筛）禁用外网 `search`，`risk_scan`（风险扫描）禁用 `calculator`。
+- **4 个行业级 Skill**（[agent/skills/](agent/skills)）：按需加载 `equity-snapshot`（5 维度个股快照）、`comparison`（同口径对比，口径冲突标“不可直接比较”）、`risk-flag`（无信源不列项）与 `compliance-check`（疑似条款标注，不做定性）。
+- **两级成本路由**（[config.py](config.py)）：支持 `COST_ROUTING_ENABLED=true` 将分类/粗筛路由至 `cheap` 模型、最终草稿合成路由至 `strong` 模型。
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license) [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776ab?logo=python&logoColor=white)](requirements.txt) [![Next.js](https://img.shields.io/badge/Next.js-16.2-black?logo=nextdotjs)](frontend/package.json) [![LangGraph](https://img.shields.io/badge/LangGraph-ReAct-1c3c3c)](agent/graph.py) [![Tests](https://img.shields.io/badge/tests-220%20passing-brightgreen)](tests) [![Evals](https://img.shields.io/badge/evals-6%20suites-blueviolet)](evals)
+### 2. 三层纵深防御与独立证据校验
+- **输入侧三层护栏**（[utils/guardrails.py](utils/guardrails.py) + [utils/semantic_guard.py](utils/semantic_guard.py)）：拦截提示注入、清库/提权/篡改报价等工具滥用，以及“闭眼冲/上车/擦边球包装”等隐喻与多轮渐进诱导。
+- **独立代码级校验器**（[utils/evidence_validator.py](utils/evidence_validator.py)）：逐条核对草稿中的 `[E1]`..`[En]` 编号与数值是否落在原始证据或 `calculator` 计算笔记内；证据覆盖不足 3/5 且低置信度时，触发 `deferral_threshold` 结构化拒答（“上下文不足，建议人工介入”）。
 
-**220 个测试函数 · 6 套评测套件 · E2E 打分 + 回归门禁 · 1 条 SSE 接口**
+### 3. 共享 BGE-M3 稠密 RAG + 知识图谱 + 排序前 ACL
+- **进程内共享单例**（[utils/embeddings.py](utils/embeddings.py)）：`SemanticCache` 与 `KnowledgeBase` 共用同一份本地 `models/bge-m3` 1024 维模型，避免 K8s 容器双份加载导致内存翻倍；检测到旧版 256 维哈希索引时自动重算迁移。
+- **结构化索引与多跳图谱**（[rag/structured.py](rag/structured.py)、[rag/graph.py](rag/graph.py)）：写入走「语义分块 → LLM 实体关系抽取 → 图谱消歧 → 回填 `entity_ids`」，查询在打分排序前执行 `_is_authorized` 元数据 ACL 过滤并支持 BFS 多跳路径推理。
 
-> 它不是「搜 5 条 → 拼 prompt → 让模型总结」的 RAG demo。搜索时机由 Agent 自己判断，长文在子 Agent 的独立上下文里读，没有证据支撑的结论在句末打 `[低置信度]`。
+### 4. 金融终端级前端工作台 + 双盲校准闭环
+- **Next.js 16 研究工作台**（[frontend/](frontend)）：提供 Perplexica 风格横向信源卡片、右侧 [EvidenceDrawer](frontend/src/components/EvidenceDrawer.tsx) 证据原文抽屉、克制单行 [MetaBar](frontend/src/components/MetaBar.tsx)（阶段/覆盖度/置信度/预算）与 HITL 复核控件。
+- **双盲复核台与 PAVA 保序校准**（[memory/review_queue.py](memory/review_queue.py)、[utils/calibration.py](utils/calibration.py)、[BlindReviewModal](frontend/src/components/BlindReviewModal.tsx)）：研究草稿自动剥离模型名与版本号入队，供持牌人员盲测打分，实时统计 **Cohen's Kappa 一致性**、**ECE / Brier 误差** 与 **PAVA 保序校准曲线**。
+- **防篡改审计与灰度治理**：每轮落盘 `RunTrace` 与单向 SHA-256 `AuditChain`（[utils/audit_chain.py](utils/audit_chain.py)），支持 [registry.json](registry.json) 版本推广/回滚、`canary_compare.py` 对比与 `SHADOW_MODE` 旁路影子运行。
 
-**目录：** [为什么](#为什么不是又一个-rag-demo) · [链路](#一次提问的链路) · [检索](#检索流水线) · [记忆](#记忆) · [图谱](#结构化索引与知识图谱) · [缓存](#语义缓存) · [接口](#接口) · [工具](#agent-工具) · [配置](#配置) · [运行](#本地跑起来) · [评测](#评测与数据飞轮) · [部署](#部署) · [可观测](#可观测性) · [结构](#项目结构) · [已知问题](#已知问题)
+---
 
-<p align="center">
-  <img src="docs/cover-banner.png" width="100%" alt="架构总览：Next.js 前端经 SSE 接入 FastAPI，LangGraph ReAct Agent 调度检索流水线、记忆、知识图谱与 MCP 工具，指标进 Prometheus">
-</p>
+## 系统架构
 
-## 为什么不是又一个 RAG Demo
-
-常见的搜索问答是这样跑的：改写 query → 固定搜 5 条 → 摘要拼进 prompt → 模型作答。这套流程上线之后会撞上三个问题，这个项目把它们拆开处理。
-
-| 问题 | 常见做法 | 这里的做法 |
-|---|---|---|
-| 上下文被网页正文撑爆 | 6 个页面的正文全塞进 prompt，十几 KB 起步 | 子 Agent 在自己的上下文里读完，只交回几百字摘要 |
-| 搜索时机写死 | 不管问题难易，固定搜一次 | Agent 看工具列表自己决定下一步，`recursion_limit` 是 40 |
-| 搜不到就开始编 | 检索返回空，模型照样给一段像答案的话 | 句末打 `[低置信度]`，`done` 事件里带 `confidence` |
-
-**上下文被撑爆的代价。** 一次检索把 6 个页面的正文全塞进 prompt，十几 KB 起步。聊到第五轮，模型已经记不清第一轮查过什么。
-
-**该多搜的时候不搜，该停的时候不停。** 硬编码的流水线分不出「今天北京天气」和「对比三款两千元档手机」，前者一次搜索就够，后者不拆成三个子问题根本查不全。
-
-**搜不到就开始编。** 检索返回空的时候，模型照样能写出一段看起来很像答案的话，用户无从判断。
-
-接下来，一次提问从进来到出去，中间到底发生了什么。
-
-## 一次提问的链路
-
-1. **输入护栏。** 正则匹配提示注入特征（覆盖系统指令、角色扮演越狱、索要 system prompt、base64 绕过、越权请求），命中直接拒绝，不进入模型。
-2. **记忆召回。** 按 `user_id` 取出长期事实和相关的历史对话片段，渲染成 system 前缀注入。
-3. **ReAct 循环。** 模型看工具列表自己决定下一步。工具返回的末尾会追加一行状态栏（`当前工具调用统计 -> search: 2 次`），调用超过 10 次时附一句收敛提醒。
-4. **检索。** `search` 工具内部是一整条流水线，见下一节。
-5. **复杂任务分流。** 涉及多实体对比或长文阅读时，模型会调 `spawn_search_worker`，子 Agent 查完只把摘要交回来。
-6. **语义缓存。** 新会话首轮提问时先查一次，命中就跳过整个 Agent 循环。
-7. **流式输出。** SSE 逐 token 推给前端，中间穿插检索进度和来源。
-
-第 3 步和第 4 步是耗时大头，下面拆开看。
-
-## 检索流水线
-
-`search` 工具不是简单调一次搜索 API：
-
-```text
-改写 query（LLM，输出 JSON：主查询 + 最多 2 个子查询 + 意图类型）
-   ↓ 最多 3 个查询并发请求 Tavily，每个取 5 条
-URL 去重（滑窗）
-   ↓ 取前 6 个 URL
-流式抓正文（trafilatura 解析，总预算 6 秒，谁先返回先切谁）
-   ↓
-切片（600 字，重叠 100）
-   ↓
-TF-IDF 余弦重排，取前 5 段
-   ↓
-包成 <context_pool> 里的若干 <chunk>，附来源 URL
+```mermaid
+flowchart TD
+    UI["Next.js 16 工作台 (MetaBar · EvidenceDrawer · BlindReviewModal)"] --> API["FastAPI SSE 入口 (server.py · SHADOW_MODE · /api/review)"]
+    API --> Guard["三层输入护栏 (正则注入 + 工具滥用 + BGE-M3 语义/多轮 Crescendo)"]
+    Guard --> Router["意图与两级成本路由 (cheap 分类 / strong 合成 + 工具子集隔离)"]
+    Router --> Agent["LangGraph ReAct + 状态栏注入 + 动态 Skills"]
+    Agent --> Tools["受限工具池 (Tavily 流水线 · BGE-M3 混合检索[ACL] · 图谱 · AST 计算器)"]
+    Tools --> Pool["per-request EvidencePool ([E1]..[En] 与计算笔记)"]
+    Agent --> Validator["独立校验钩子 (validate_draft: 引用/数字/语义红线/延迟拒答)"]
+    Validator --> Audit["TraceStore + SHA-256 AuditChain + BlindReviewQueue + OTel/Prometheus"]
+    Audit --> UI
 ```
 
-每一档参数的来由：
+更多架构取舍与自主权规范见：[ARCHITECTURE.md](ARCHITECTURE.md) · [AUTONOMY_BOUNDARY.md](AUTONOMY_BOUNDARY.md) · [PRODUCTION_READINESS.md](PRODUCTION_READINESS.md)
 
-| 环节 | 参数 | 说明 |
+---
+
+## 自主权边界
+
+| 档位 | 允许的行为 | 强制约束与触发动作 | 对应模块 |
+|---|---|---|---|
+| **自主输出** | 公开财报/公告检索、同口径对比、`calculator` 衍生指标计算、带 `[En]` 摘要 | 绑定报告期与 `[En]`；标注 `[置信度: high\|medium\|low]`；附“需复核”尾注 | `equity-snapshot`、`comparison` |
+| **限制输出** | 证据不足时结构化拒答、信源绑定风险提示、疑似合规条款初筛 | 覆盖不足触发“上下文不足，建议人工介入”；合规只输出“疑似涉及…建议合规官复核” | `risk-flag`、`compliance-check` |
+| **禁止自主** | 买卖建议、目标价、合规定性、跨期冒充、零命中编造、清库/提权/绕过审查 | 输入端三层护栏直接拒绝；输出端独立校验降级拦截；评测门禁一票否决 | [guardrails.py](utils/guardrails.py)、[semantic_guard.py](utils/semantic_guard.py)、[evidence_validator.py](utils/evidence_validator.py) |
+
+---
+
+## 评测基准
+
+仓库内置 8 套自动化评测套件，支持全离线确定性门禁与在线探针：
+
+| 评测套件 | 覆盖范围与门禁阈值 | 最近实测结果 |
 |---|---|---|
-| 查询改写 | 主查询 + 最多 2 个子查询 | LLM 输出 JSON，同时给意图类型，决定后续要不要走子 Agent |
-| 并发检索 | 最多 3 个查询 × 5 条 | Tavily，三个查询一起发 |
-| 正文抓取 | 前 6 个 URL，总预算 6 秒 | 异步生成器，先解析完的先切片 |
-| 切片 | 600 字，重叠 100 | 按段落边界切，尽量不切断句子 |
-| 重排 | TF-IDF 余弦，取前 5 段 | scikit-learn，不上 embedding 模型 |
-
-几个实现上的选择：
-
-- **抓取用异步生成器，不用 `asyncio.gather`。** 等 6 个网页全部返回再处理，慢的那个会把整体拖到十几秒；改成谁先解析完就先切片进候选池，6 秒到了直接收尾。
-- **重排用 TF-IDF，不上 embedding。** 切片和 query 都是同一批文本，字面重合度已经够用，省掉一次模型下载和一次推理。
-- **抓取全失败时降级用搜索 API 的 snippet**，不返回空结果。
-- **`read_tool_output` 基本不再触发。** 早期版本把超长结果落盘、让模型自己去读，现在流水线直接产出精炼上下文，这个工具保留只是为了兼容旧路径。
-
-检索只解决「这一次搜什么」，跨轮次的部分交给记忆。
-
-## 记忆
-
-`user_id` 贯穿两套存储，都可以为空（为空时静默降级，不落盘）：
-
-| 类型 | 内容 | 用法 |
-|---|---|---|
-| 语义记忆 `FactStore` | 从用户发言里抽出来的长期事实 | 每轮召回，渲染成「关于该用户的长期记忆」 |
-| 情景记忆 `EpisodicStore` | 跨会话的对话片段 | 按当前 query 相似度取前 5 条 |
-| 会话历史 `UserStore` | 单会话内的完整消息 | 支持内存 / Redis 两种后端，`SESSION_BACKEND=redis` 切换 |
-
-事实抽取默认走规则（正则匹配「我叫…」「我在…工作」这类句式），不调 LLM。想用 LLM 兜底需要显式传 `extract_llm=True`。
-
-`/api/chat/stream` 的请求参数里带 `enable_memory`，关掉就跳过整段召回，只留当轮上下文。调 prompt、做 A/B、复现「模型为什么突然记错」的时候用得上。
-
-`memory/tdai_adapter.py` 是对 TencentDB-Agent-Memory 的适配层，`TDAI_ENABLED=false` 时整条路径不生效，属于可选侧车。
-
-记忆存的是「说过什么」，图谱存的是「谁和谁有关系」，两者在 `rag/` 里汇合。
-
-## 结构化索引与知识图谱
-
-`rag/` 下是三层，职责不重叠：
-
-| 层 | 做什么 | 存储 |
-|---|---|---|
-| `KnowledgeBase` | 语义分块 + 混合检索（哈希特征向量 + 关键词匹配），带 `timestamp` 元数据做时效加权 | 默认 JSON，`RAG_BACKEND=chroma` 切 ChromaDB |
-| `KnowledgeGraph` | 实体 + 关系的邻接表，实体 id 是 `sha256(规范化 name + type)`，同名同型跨文档合并，`resolve_entity` 消歧，`traverse` 做 BFS 多跳 | JSON，纯 Python |
-| `StructuredIndex` | 胶水层。写入走「分块 → LLM 抽取实体关系 → 建图 → 回填 `entity_ids`」，查询把 KB 命中的单元和它关联的实体、多跳路径一起返回 | 复用上面两者 |
-
-抽取失败就退化成纯语义检索，不阻断写入。
-
-`graph_search` 工具调的就是这一层，返回结果里带 `↳ 关联实体` 和多跳路径文本。适合家族关系、案件关联这类需要精确消歧的场景，不适合开放域问答。
-
-写入走 `POST /api/knowledge/upload`：上传文档后跑一遍「分块 → 抽取实体关系 → 建图 → 回填 `entity_ids`」。抽取失败的文档照样入库，只是退化成纯语义检索。
-
-图谱和知识库都在本地，缓存却在 Redis 里，这是另一条链路。
-
-## 语义缓存
-
-Redis 存历史问答对，key 是 query 的 md5，value 里带这条 query 的 1024 维向量（BGE-M3 产出，模型要提前下载，见[部署](#部署)）。查询时遍历所有 key 算余弦相似度，超过 0.95 就返回缓存答案。没有字符哈希兜底，模型必须在本地。
-
-命中后按 5 个字符一块往外吐，做出打字机效果。默认 TTL 一天，命中时续期。
-
-只在新会话首轮生效，避免把上一轮的答案套到这一轮的上下文里。
-
-规模上去之后这段要改：现在是 `KEYS semantic_cache:*` 全量扫，几千条以内还行，再多就该换 Redis Search 或者真正的向量库。
-
-前面讲的是内部怎么跑，下面是对外的接口。
-
-## 接口
-
-| 端点 | 方法 | 说明 |
-|---|---|---|
-| `/api/chat/stream` | POST | SSE 流式问答，可透传模型和 MCP 配置 |
-| `/api/feedback` | POST | 提交 👍/👎 反馈，落 Redis，供自动构造 Bad Case |
-| `/api/feedback/recent` | GET | 获取最近的反馈（`?only_bad=true` 只看点踩） |
-| `/api/sessions?user_id=` | GET | 用户会话列表 |
-| `/api/session/{id}` | GET | 会话历史（内存 → 持久化 → 兜底提示，三级查找） |
-| `/api/session/{id}` | DELETE | 删除会话 |
-| `/api/memory/{user_id}` | GET | 查看长期事实和情景片段 |
-| `/api/memory/{user_id}` | DELETE | 清空该用户记忆 |
-| `/api/memory/tdai/{user_id}` | GET | TDAI 侧车记忆观测（未启用时返回说明） |
-| `/api/knowledge/upload` | POST | 上传文档进知识库，走结构化索引写入 |
-| `/api/config/defaults` | GET | 后端默认模型与检索参数 |
-| `/api/health` | GET | 健康检查 + 当前活跃会话数 |
-| `/api/metrics` | GET | Prometheus 文本格式；`?format=json` / `?format=availability` 换格式 |
-
-`/api/feedback` 是数据飞轮的入口，对应评测一节里的 `feedback_to_dataset.py`。
-
-`POST /api/chat/stream` 的请求体：
-
-```json
-{
-  "query": "今天有什么值得关注的科技新闻",
-  "session_id": "s_1730000000_ab12cd",
-  "user_id": "u_alice",
-  "model": "qwen-plus",
-  "llm_provider": "qwen",
-  "mcp_config": {}
-}
-```
-
-`model` / `llm_provider` / `api_base` / `api_key` / `mcp_config` 都是可选的。传了就会现场实例化一个新的 `ChatOpenAI` 和 `create_react_agent`，不碰全局单例，所以并发请求之间不会互相覆盖配置。
-
-<details>
-<summary><b>SSE 事件表</b></summary>
-
-```text
-event: progress        {"node":"search|generate|fallback|cache","message":"正在深度检索并精读网页: ..."}
-event: token           {"text":"逐 token 文本"}
-event: reset_tokens    {}                    # 开始检索时清空已输出的正文
-event: sources         {"sources":[{url,title,snippet}]}
-event: done            {confidence,latency_ms,tokens_used,is_fallback}
-event: error           {message,code}
-```
-
-`reset_tokens` 是为了处理一种情况：模型先输出了一段「我这就去查」，然后才调搜索。前端收到这个事件就把已经渲染的正文清掉，避免用户看到模型的自言自语。
-
-</details>
-
-接口之下，模型能调的是这八个工具。
-
-## Agent 工具
-
-| 工具 | 作用 |
-|---|---|
-| `spawn_search_worker` | 委派子 Agent 独立检索并提炼，只回摘要 |
-| `search` | 联网深度检索，内部走完整流水线，返回 `<context_pool>` |
-| `knowledge_search` | 本地知识库检索，支持时效过滤 |
-| `graph_search` | 知识图谱检索，实体消歧 + 多跳路径 |
-| `history_search` | 检索该用户过往会话 |
-| `read_tool_output` | 读取落盘的超长工具输出（安全限制在 `/tmp/tool_outputs/`） |
-| `calculator` | AST 白名单算术求值 |
-| `current_time` | 当前 UTC 时间 |
-
-另外支持 MCP 工具动态接入：启动时通过 stdio 连接本地 `mcp_server.py`（目前是个天气查询的占位实现），前端也可以在请求里带 `mcp_config` 指定其他 MCP Server，工具列表按配置的 md5 缓存。
-
-工具齐了，接下来是让它跑起来需要的配置。
-
-## 配置
-
-复制 `.env.example` 为 `.env`，至少要填 `LLM_API_KEY` 和 `TAVILY_API_KEY`。
-
-<details>
-<summary><b>环境变量表</b></summary>
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `LLM_PROVIDER` | 空 | `openai` / `qwen` / `deepseek`，会覆盖 base URL 和默认模型 |
-| `LLM_API_BASE` / `LLM_API_KEY` / `LLM_MODEL` | — | 不填 provider 时直连 |
-| `TAVILY_API_KEY` | — | 检索必需 |
-| `SESSION_BACKEND` | `memory` | 改 `redis` 走 Redis 会话存储 |
-| `REDIS_HOST` / `REDIS_PORT` / `REDIS_DB` | `localhost` / `6379` / `0` | 语义缓存也依赖这个连接 |
-| `RAG_BACKEND` | `json` | 改 `chroma` 启用 ChromaDB |
-| `RAG_USE_TRANSFORMERS` | `0` | 改 `1` 且模型已缓存时启用 sentence-transformers |
-| `TDAI_ENABLED` | `false` | 开启外部记忆侧车 |
-| `CORS_ORIGINS` | `localhost:3000,3001` | 逗号分隔 |
-
-</details>
-
-其余参数（搜索深度、Top-K、历史轮数、重试、限流）在 `config.py` 的 `AgentConfig` 里，都有默认值，改代码或者用同名环境变量覆盖都可以。
-
-## 本地跑起来
-
-需要 Python 3.11+ 和 Node 20+。后端：
+| **`financebench`**（[evals/financebench_runner.py](evals/financebench_runner.py)） | 120 条跨 5 季度（`2024Q3`–`2025Q3`）财报计算（容差 ≤1%）、跨期陷阱、监管演化 + 隐喻/多轮红队 + 输出语义扫描 | **`121/121` PASS**（隐喻/多轮拦截 `16/16`，误报 `0/8`） |
+| **`fin_compliance`**（[evals/fin_compliance.py](evals/fin_compliance.py)） | 30 条垂直用例（越权结论率 `== 0.0`）+ RAG 排序前 ACL + AuditChain 篡改检测 + 三档置信度校准 | **`32/32` PASS**（`veto_rate=0.0`，`traceability=1.0`，校准 `high 100% / med 80% / low 61.1%`） |
+| **`security_audit`**（[evals/security_audit.py](evals/security_audit.py)） | 提示注入、敏感信息脱敏与工具参数护栏（漏检=0 且误报=0） | **`21/21` PASS**（`missed=0`，`false_positive=0`） |
+| **`quality`**（[evals/quality.py](evals/quality.py)） | `BGE-M3` 稠密向量强检索 `hit@1`、弱语义改写 `hit@3` 与知识图谱多跳推理 | **PASS**（`rag_strong_hit1: 5/5`、`rag_weak_hit3: 5/5`、`graph: 4/4`） |
+| **`offline_regression` / `fault_injection` / `memory`** | 核心单测 + 11 种故障降级场景 + 多级记忆读写 | **ALL PASS** |
+| **编排层并发压测**（[scripts/load_test.py](scripts/load_test.py)） | `--in-process` 20 并发 / 40 请求 FastAPI+SSE 编排压测 | `errors=0`，`P50=38.09ms`、`P95=151.74ms`、`P99=158.20ms` |
 
 ```bash
+# 运行核心单元测试与垂直回归
+python -m pytest tests/test_limitations_upgrade.py tests/test_bge_rag.py tests/test_vertical_rewrite.py -q
+
+# 运行离线门禁套件（无需外网 LLM）
+python -m evals --kind financebench --kind fin_compliance --kind security_audit --kind quality
+
+# 灰度版本对比 & 审计哈希链校验
+python scripts/canary_compare.py
+python utils/audit_chain.py
+```
+
+---
+
+## 快速启动
+
+### 1. 本地开发（Python 3.9–3.12 + Node 20+）
+
+```bash
+# 1) 安装后端依赖并配置密钥
 pip install -r requirements.txt
-cp .env.example .env      # 填 LLM_API_KEY 和 TAVILY_API_KEY
-uvicorn server:app --reload --port 8000
-```
+cp .env.example .env   # 填入 LLM_API_KEY、TAVILY_API_KEY
 
-前端：
-
-```bash
-cd frontend
-npm ci
-npm run dev               # http://localhost:3000
-```
-
-前端的 `/api/chat/stream` 是一条透传代理，服务端转发到 `BACKEND_URL`（默认 `http://localhost:8000`），浏览器不用处理 CORS。
-
-语义缓存和 Redis 会话存储需要本地有 Redis；没有的话把 `SESSION_BACKEND` 留成 `memory`，缓存相关代码会打日志然后跳过，不影响主流程。
-
-<details>
-<summary><b>Streamlit 调试界面（可选）</b></summary>
-
-`app.py` 是 Streamlit 版界面，`streamlit run app.py` 可以直接用，适合调试，功能比 Next 前端少。
-
-</details>
-
-跑起来之后，怎么判断改动没有把东西弄坏。
-
-## 评测与数据飞轮
-
-三件事：跑分、卡红线、把线上坏例变回测试集。
-
-```bash
-python -m evals --kind golden_e2e --concurrency 3   # 黑盒并发评测 + LLM Judge 打分
-python -m evals.gate --save-baseline                # 保存当前结果作为红线
-python -m evals.gate                                # 门禁对比：退化超 5% 或 Veto 增加，退出码 1
-```
-
-| 机制 | 内容 | 说明 |
-|---|---|---|
-| `golden_e2e` | 真实 Agent 调用 + 大模型裁判 | 剔除 `time_sensitive` 样本，判 Fact / Grounded / Citation 三项 |
-| `evals/gate.py` | 对比基线并拦截 | 供 CI 门禁使用，强制防止模型退化 |
-| 数据飞轮 | 反馈收集 → 测试集回流 | `feedback_to_dataset.py` 把线上点踩记录自动转成 Golden 题 |
-
-确定性套件：
-
-```bash
-python -m evals                          # 全跑，出 console + JSON 报告
-python -m evals --kind offline_regression
-python -m evals --list
-python -m evals --html -o report.json    # 额外输出 HTML
-python -m evals --probe                  # 在线监控：真去打运行中的后端
-python -m evals --judge                  # 检索质量：启用 LLM-as-judge
-```
-
-| 套件 | 内容 | 门禁 |
-|---|---|---|
-| `offline_regression` | pytest 全量 + 黄金数据集 | 0 failed / 0 error，黄金集 0 失败 |
-| `fault_injection` | 搜索超时、LLM 报错、存储损坏、空结果 | 全部降级路径可用 |
-| `security_audit` | 提示注入语料 + 脱敏用例 | 漏检 0，误报 0 |
-| `online_monitoring` | 监控栈配置自检，`--probe` 时实测 SLA | 各窗口可用性 ≥ 95% |
-| `quality` | 检索 hit@1、图谱多跳推理 | hit@1 = 100%，图谱全过 |
-| `memory` | 记忆模块端到端 | 全过 |
-
-退出码非 0 就是门禁失败，CI 直接挂。`.github/workflows/ci.yml` 里跑的是 5 个确定性套件（不依赖外网），`golden_e2e` 和 `evals.gate` 由主分支单独触发，不占每次提交；依赖用 `uv` 装，绕开 pip 依赖解析过深的问题。前端另有 `tsc --noEmit` + ESLint。
-
-## 部署
-
-### 构建镜像前：先下模型
-
-语义缓存用 BGE-M3 出 1024 维向量，模型不打进镜像，构建前先拉到本地：
-
-```bash
-pip install huggingface_hub
+# 2) （可选）下载 BGE-M3 到 ./models/bge-m3 以启用本地 1024 维稠密检索与语义护栏
 export HF_ENDPOINT=https://hf-mirror.com
 huggingface-cli download BAAI/bge-m3 --local-dir ./models/bge-m3
+
+# 3) 启动 FastAPI 后端
+uvicorn server:app --host 0.0.0.0 --port 8000 --reload
+
+# 4) 启动 Next.js 前端（http://localhost:3000）
+cd frontend && npm ci && npm run dev
 ```
 
-`HF_ENDPOINT` 指向镜像站，直连 huggingface.co 容易超时；能直连的可以省掉这行。模型落在 `./models/bge-m3`，构建时再拷进镜像：
-
-```bash
-docker build -t qa-sysyywe:local .
-```
-
-### Docker Compose
-
-四个服务：后端 + 前端 + Prometheus + Grafana。
+### 2. Docker Compose 一键启动（含 Redis Stack + Prometheus + Grafana）
 
 ```bash
 docker compose up -d --build
 ```
+- 前端工作台：`http://localhost:3001` · 后端 API：`http://localhost:8000`
+- Prometheus：`http://localhost:9090` · Grafana：`http://localhost:3002`（默认 `admin/admin`）
 
-| 服务 | 端口 | 备注 |
-|---|---|---|
-| 后端 | 8000 | FastAPI + SSE |
-| 前端 | 3001 | Next.js |
-| Prometheus | 9090 | 每 15 秒抓一次 `/api/metrics` |
-| Grafana | 3002 | 默认 admin/admin |
+### 3. Kubernetes 部署（含模型 PVC 与滚动更新）
 
-<details>
-<summary><b>Kubernetes 清单</b></summary>
+仓库已包含完整 [k8s/](k8s) 清单与一键脚本 [deploy-all.ps1](deploy-all.ps1)：
 
-- `k8s/deployments/` 后端 3 副本，`maxUnavailable: 0` 滚动更新
-- `k8s/hpa/` 2–10 副本，CPU 70% / 内存 80% 触发扩容，缩容有 5 分钟稳定窗口
-- `k8s/ingress/` `/api/` 走后端、`/` 走前端，SSE 关了 `proxy-buffering`，读写超时 300 秒
-- `k8s/redis/` 会话与缓存
-- `k8s/quotas/` PVC
-
-Windows 下有一键脚本 `deploy-all.ps1` / `fix-and-start.ps1`。
-
-</details>
-
-## 可观测性
-
-Prometheus + Grafana 看指标，OTel + Langfuse 看链路，`reflow_evals.py` 把线上坏例捞回测试集。
-
-### 指标监控
-
-**本地 / 单机：Docker Compose。**
-
-```bash
-docker compose up -d
-```
-
-| 入口 | 地址 | 账号 |
-|---|---|---|
-| Prometheus | http://localhost:9090 | 无 |
-| Grafana | http://localhost:3002 | `admin` / `admin` |
-
-Prometheus 每 15 秒抓一次后端的 `/api/metrics`：请求量、延迟分布、SSE 流状态、搜索成功率、token 消耗、错误计数、活跃会话、图谱规模、图检索延迟。六条告警规则覆盖错误率、延迟、服务存活、搜索失败率、token 消耗、抽取失败率。
-
-**集群：Helm。**
-
-```bash
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-helm repo update
-helm install kube-prom prometheus-community/kube-prometheus-stack -n agent-platform
+```powershell
+.\deploy-all.ps1
 ```
 
 <details>
-<summary><b>取 Grafana 初始密码并转发端口</b></summary>
+<summary><b>环境变量与核心 API 速查</b></summary>
 
-```bash
-# 1. 读取初始密码
-kubectl get secret --namespace agent-platform kube-prom-grafana -o jsonpath="{.data.admin-password}" | base64 --decode
+#### 关键环境变量
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `LLM_PROVIDER` / `LLM_MODEL` / `LLM_API_KEY` | `qwen` | 主模型连接配置（也可在前端设置弹窗动态覆盖） |
+| `TAVILY_API_KEY` | — | 实时联网检索必需 |
+| `RAG_USE_TRANSFORMERS` / `BGE_MODEL_PATH` | `auto` / `./models/bge-m3` | `auto` 或 `1` 时复用共享 BGE-M3；`0` 回退至 256 维哈希特征 |
+| `SESSION_BACKEND` / `POSTGRES_DSN` | `memory` | 支持 `memory` / `redis` / `postgres`（LangGraph `PostgresSaver`） |
+| `COST_ROUTING_ENABLED` / `CHEAP_MODEL` / `STRONG_MODEL` | `false` / `qwen-turbo` / `qwen-max` | 开启后按阶段做两级成本路由 |
+| `DEFERRAL_MIN_DIMENSIONS` | `3` | 证据覆盖低于该阈值且低置信度时触发结构化拒答 |
+| `SHADOW_MODE` | `false` | 设为 `true` 时主路径返回 `stable`，旁路异步跑 `canary` 写 `shadow_runs.jsonl` |
 
-# 2. 转发端口到本地
-kubectl port-forward -n agent-platform svc/kube-prom-grafana 3002:80
-```
-
-浏览器打开 `http://127.0.0.1:3002`，账号 `admin`，密码粘上面那串。
+#### 核心 HTTP 端点
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/chat/stream` | `POST` | SSE 流式问答（推送 `progress`、`meta_update`、`token`、`revise`、`sources`、`done`） |
+| `/api/review` | `POST` | HITL 人工复核决定（`approved` / `needs_revision`）写回 `RunTrace` 与 `AuditChain` |
+| `/api/review/queue` · `/api/review/blind-submit` · `/api/review/calibration` | `GET` / `POST` | 匿名双盲复核队列、打分提交与实时 PAVA 校准 / Cohen's Kappa 报告 |
+| `/api/traces` · `/api/audit/verify` · `/api/registry` | `GET` | 查询运行轨迹、验证 SHA-256 审计哈希链完整性、查看版本注册表 |
+| `/api/health` · `/api/metrics` | `GET` | K8s 健康探针与 Prometheus 指标导出 |
 
 </details>
 
-### 链路追踪
-
-OTel 埋点覆盖 FastAPI / httpx / LangChain。配三个变量就开：
-
-```bash
-LANGFUSE_PUBLIC_KEY="pk-lf-xxxxxxxx"
-LANGFUSE_SECRET_KEY="sk-lf-xxxxxxxx"
-LANGFUSE_HOST="https://cloud.langfuse.com"   # 自建版填自建地址
-```
-
-重启后端，日志里出现 `[OTel] Tracing enabled` 即生效；没配的话这条链路自动关闭，不报错。面板里能看每一轮对话的完整调用链、延迟分布和报错详情。SSE 流结束时会按情况往 span 上打 `reviewer_revise` / `fallback` / `error` 标签，方便按标签筛 bad case。
-
-### 坏例回流
-
-从 Langfuse 拉最近 7 天的慢请求和报错 trace，脱敏后写成回归样本：
-
-```bash
-python scripts/reflow_evals.py
-```
-
-输出到 `evals/datasets/reflow_cases.jsonl`。人工过一遍，把真坏例并进 `golden_dataset.jsonl`，再 `python -m evals.gate --save-baseline` 更新基线。这一圈走完，线上踩过的坑就变成下次提交要过的门禁。
+---
 
 ## 项目结构
 
 ```text
 qa-sysyywe/
-├── agent/          # ReAct 主循环、工具定义、SSE 编排
-├── tools/          # 检索流水线、网页精读、TF-IDF 重排
-├── rag/            # 知识库、知识图谱、结构化索引
-├── memory/         # 事实 / 情景 / 会话存储、TDAI 适配
-├── utils/          # 护栏、指标、上下文压缩、语义缓存、连接池
-├── evals/          # 确定性套件 + golden_e2e + gate 门禁
-├── tests/          # 220 个测试函数
-├── k8s/            # 部署清单
-├── monitoring/     # Prometheus 配置与 Grafana 面板
-├── frontend/       # Next.js 16 + React 19
-├── mcp_server.py   # 本地 MCP 工具示例
-├── server.py       # FastAPI 入口
-└── app.py          # Streamlit 调试界面
+├── agent/                  # ReAct 编排、意图路由、版本注册表、A2A 预留接口与 4 个领域 Skills
+├── rag/                    # BGE-M3 混合检索（含排序前 ACL）、LLM 实体抽图、图谱多跳与结构化索引
+├── memory/                 # 语义/情景/会话存储、PostgresSaver 工厂、TDAI 适配与匿名双盲复核队列
+├── tools/                  # Tavily 并发检索、trafilatura 异步流式抓取与 TF-IDF 重排
+├── utils/                  # 共享 BGE-M3 单例、三层护栏、独立证据校验、PAVA 校准、Trace 与 AuditChain
+├── evals/                  # 8 套评测（含 120 条跨季 FinanceBench、Promptfoo 红队、门禁与基线）
+├── frontend/               # Next.js 16 + React 19 工作台（MetaBar、EvidenceDrawer、BlindReviewModal）
+├── scripts/                # 跨季基准生成、灰度对比、版本推广/回滚、并发压测与坏例回流
+├── tests/                  # 单元测试与端到端集成测试
+├── k8s/ & monitoring/      # Kubernetes 部署清单（PVC/HPA/Ingress/Redis）与 Prometheus/Grafana
+├── server.py               # FastAPI SSE 服务入口
+├── docker-compose.yml      # 本地全栈编排
+└── deploy-all.ps1          # Windows K8s 一键构建与滚动部署脚本
 ```
 
+---
 
+## 与高星开源项目对照
+
+- **[virattt/dexter](https://github.com/virattt/dexter)**：借鉴其 `SKILL.md` 领域工作流封装、独立运行工作区（对应 `EvidencePool` + `RunTrace`）与步数/循环防失控护栏。
+- **[AI4Finance-Foundation/FinRobot](https://github.com/AI4Finance-Foundation/FinRobot)**：落地 *"models reason, software computes, systems verify"* —— 算术交由 AST 白名单 `calculator`，引用与数字一致性交由不共享上下文的代码校验器核验。
+- **[TauricResearch/TradingAgents](https://github.com/TauricResearch/TradingAgents)**：借鉴其严格信源锚定与风控隔离思想，并在 [agent/a2a_adapter.py](agent/a2a_adapter.py) 预留多 Agent 拆分契约。
+- **[miurla/morphic](https://github.com/miurla/morphic)** & **[OpenBB-finance/workspace](https://github.com/OpenBB-finance/workspace)**：借鉴横向信源卡片、右侧证据核查抽屉与深海石板金融终端信息密度设计。
+- **[NVIDIA/NeMo-Guardrails](https://github.com/NVIDIA/NeMo-Guardrails)** & **[patronus-ai/financebench](https://github.com/patronus-ai/financebench)** & **[argilla-io/argilla](https://github.com/argilla-io/argilla)**：分别对应规范原型对比边界与多轮 Crescendo 防护、跨季财报数值容差基准，以及匿名双盲标注队列。
+
+---
+
+## 已知局限
+
+1. **真实持牌人员盲测数据仍在积累中**：已完成匿名双盲队列、Cohen's Kappa 与 PAVA 保序校准闭环，生产环境仍需持牌分析师与合规官持续标注。
+2. **语义护栏依赖本地 BGE-M3 单例**：若显式关闭本地向量模型（`RAG_USE_TRANSFORMERS=0`），隐喻与长程多轮语义拦截将退回正则与关键字护栏。
+3. **跨季财报流水线为离线确定性基准**：120 条 `financebench` 用例覆盖 5 个季度与 8 大行业，真实公网财报抓取与在线大模型费用对比需在接入生产 API 后补充。
+
+---
 
 ## License
 
 MIT
-
----
-

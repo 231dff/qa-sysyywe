@@ -6,7 +6,8 @@ metadata:
 data:
   LOG_LEVEL: "INFO"
   RAG_BACKEND: "json"
-  RAG_USE_TRANSFORMERS: "0"
+  RAG_USE_TRANSFORMERS: "1"
+  BGE_MODEL_PATH: "/app/models/bge-m3"
   CORS_ORIGINS: "http://localhost:3000,http://localhost:3001"
   TDAI_ENABLED: "false"
   TDAI_GATEWAY_URL: "http://tdai-gateway.agent-platform.svc.cluster.local:8420"

@@ -12,6 +12,8 @@ from evals.core import (
     KIND_SECURITY,
     KIND_QUALITY,
     KIND_MEMORY,
+    KIND_FIN_COMPLIANCE,
+    KIND_FINANCEBENCH,
     KIND_LABELS,
     Assertion,
     CaseResult,

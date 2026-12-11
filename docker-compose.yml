@@ -22,12 +22,15 @@ services:
       # ★ 新增：连接 Docker 网络内的 Redis Stack
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - RAG_USE_TRANSFORMERS=1
+      - BGE_MODEL_PATH=/app/models/bge-m3
       # 容器内连宿主机 TencentDB-Agent-Memory Gateway
       - TDAI_GATEWAY_URL=http://host.docker.internal:8420
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - kb_data:/app/data             # 知识库/图谱/会话 JSONL 持久化
+      - ./models:/app/models:ro       # 共享本地 BGE-M3 权重（RAG + 语义缓存共用）
       - ./providers.yaml:/app/providers.yaml:ro   # ★ 新增：Provider 配置挂载（只读）
     networks:
       - search-network

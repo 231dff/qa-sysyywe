@@ -2,7 +2,10 @@
 智能搜索助手 — 网页精读提取器 (DeepSeek 级清洗与截断)
 """
 import httpx
-import trafilatura
+try:
+    import trafilatura
+except ImportError:
+    trafilatura = None
 import asyncio
 import logging
 import time
@@ -56,14 +59,19 @@ async def fetch_and_extract(url: str, client: httpx.AsyncClient) -> str:
 
         # DeepSeek 策略：开启 favor_precision（精准模式），过滤导航栏和页脚
         try:
-            content = await asyncio.to_thread(
-                trafilatura.extract, 
-                resp.text, 
-                include_comments=False, 
-                include_tables=True, 
-                favor_precision=True, # ★ 核心：高精度提取正文
-                no_fallback=False
-            )
+            if trafilatura is not None:
+                content = await asyncio.to_thread(
+                    trafilatura.extract,
+                    resp.text,
+                    include_comments=False,
+                    include_tables=True,
+                    favor_precision=True,  # ★ 核心：高精度提取正文
+                    no_fallback=False,
+                )
+            else:
+                text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", resp.text, flags=re.DOTALL | re.IGNORECASE)
+                content = re.sub(r"<[^>]+>", " ", text)
+                content = re.sub(r"\s+", " ", content).strip()
         except Exception as e:
             logger.warning(f"[WebExtractor] trafilatura 解析崩溃 {url[:30]}: {e}")
             content = ""

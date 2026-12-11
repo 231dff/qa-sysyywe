@@ -217,3 +217,44 @@ def get_session_store():
 
 
 SessionStore = MemorySessionStore
+
+
+# ============================================================
+# Day 20: LangGraph Checkpointer 工厂 (PostgresSaver / MemorySaver 降级)
+# ============================================================
+_checkpointer_instance: Optional[object] = None
+_checkpointer_ctx: Optional[object] = None
+
+
+def get_langgraph_checkpointer():
+    """
+    返回 LangGraph 持久化 Checkpointer：
+    - 当 SESSION_BACKEND=postgres 且配置了 POSTGRES_DSN 时，使用 PostgresSaver（支持跨进程/重启恢复）
+    - 否则或缺少依赖时，安全降级为 MemorySaver
+    """
+    global _checkpointer_instance, _checkpointer_ctx
+    if _checkpointer_instance is not None:
+        return _checkpointer_instance
+
+    cfg = get_agent_config()
+    backend = (cfg.session_backend or "memory").lower()
+    dsn = (cfg.postgres_dsn or "").strip()
+
+    if backend == "postgres" and dsn:
+        try:
+            from langgraph.checkpoint.postgres import PostgresSaver
+            ctx = PostgresSaver.from_conn_string(dsn)
+            saver = ctx.__enter__()
+            saver.setup()
+            _checkpointer_ctx = ctx
+            _checkpointer_instance = saver
+            return _checkpointer_instance
+        except Exception as e:
+            print(f"[Checkpointer] PostgresSaver 初始化失败，降级为 MemorySaver: {e}")
+
+    try:
+        from langgraph.checkpoint.memory import MemorySaver
+        _checkpointer_instance = MemorySaver()
+    except Exception:
+        _checkpointer_instance = None
+    return _checkpointer_instance

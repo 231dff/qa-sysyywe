@@ -33,35 +33,46 @@ _DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 
 
 # ============================================================
-# Embedding 封装（懒加载，离线降级）
+# Embedding 封装（优先复用本地 models/bge-m3 共享单例，离线降级为哈希特征）
 # ============================================================
 def get_embedder():
     """
-    懒加载本地 embedding 模型。
-
-    生产级策略：
-    - 默认走确定性哈希特征检索（稳定、零依赖、零冲突）
-    - 仅当 RAG_USE_TRANSFORMERS=1 且模型已本地缓存时，才加载 sentence-transformers
+    获取 RAG 向量化模型：
+    - RAG_USE_TRANSFORMERS=0/false/off：显式禁用模型，走 256 维确定性哈希特征
+    - 默认 ("auto") 或 "1"/"true"：优先复用 utils.embeddings 中的本地 BGE-M3 共享单例，
+      不可用时自动降级为 256 维哈希特征（绝不阻断服务）
     """
     global _embedder, _embedder_unavailable
+    flag = os.environ.get("RAG_USE_TRANSFORMERS", "auto").strip().lower()
+    if flag in ("0", "false", "off", "no"):
+        return None
+
     if _embedder is not None:
         return _embedder
     if _embedder_unavailable:
         return None
 
-    if os.environ.get("RAG_USE_TRANSFORMERS") != "1":
-        _embedder_unavailable = True
-        return None
-
-    model_name = os.environ.get("EMBEDDING_MODEL", _DEFAULT_EMBEDDING_MODEL)
     try:
-        from sentence_transformers import SentenceTransformer
-        # local_files_only=True：离线时立即抛错（不重试），触发哈希降级
-        _embedder = SentenceTransformer(model_name, local_files_only=True)
+        from utils.embeddings import get_shared_embedder
+        model = get_shared_embedder()
+        if model is not None:
+            _embedder = model
+            return _embedder
     except Exception:
-        _embedder_unavailable = True
-        _embedder = None
-    return _embedder
+        pass
+
+    if flag in ("1", "true", "on", "yes"):
+        model_name = os.environ.get("EMBEDDING_MODEL", _DEFAULT_EMBEDDING_MODEL)
+        try:
+            from sentence_transformers import SentenceTransformer
+            _embedder = SentenceTransformer(model_name, local_files_only=True)
+            return _embedder
+        except Exception:
+            pass
+
+    _embedder_unavailable = True
+    _embedder = None
+    return None
 
 
 def _hash_features(text: str, dim: int = 256) -> list[float]:
@@ -78,12 +89,26 @@ def _hash_features(text: str, dim: int = 256) -> list[float]:
 
 
 def _embed_texts(texts: list[str]) -> list[list[float]]:
-    """批量向量化；模型不可用时降级为确定性哈希特征向量（维度 256）。"""
+    """批量向量化；优先使用本地 BGE-M3（1024 维），不可用时降级为确定性哈希特征向量（256 维）。"""
+    if not texts:
+        return []
     model = get_embedder()
     if model is not None:
-        vectors = model.encode(texts, normalize_embeddings=True)
+        vectors = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
         return vectors.tolist()
     return [_hash_features(t) for t in texts]
+
+
+def _active_embedding_meta() -> tuple[str, int]:
+    """返回当前生效的 embedding 标识与维度。"""
+    model = get_embedder()
+    if model is not None:
+        try:
+            dim = int(model.get_sentence_embedding_dimension() or 1024)
+        except Exception:
+            dim = 1024
+        return ("bge-m3", dim)
+    return ("hash-256", 256)
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -243,7 +268,7 @@ class KnowledgeBase:
         - entity_ids: 关联的知识图谱实体（由 StructuredIndex 回填）
         """
         now_iso = datetime.now(timezone.utc).isoformat()
-        entries = []
+        pending_units: list[tuple[str, str, dict]] = []
 
         for i, doc in enumerate(documents):
             meta = dict(metadatas[i]) if metadatas and i < len(metadatas) else {}
@@ -257,15 +282,25 @@ class KnowledgeBase:
                 unit_meta.setdefault("unit_index", idx)
                 unit_meta.setdefault("doc_id", doc_id)
                 unit_meta.setdefault("entity_ids", [])
-                entries.append({
-                    "id": self._doc_id(unit, meta.get("timestamp", "")),
-                    "text": unit,
-                    "embedding": _embed_texts([unit])[0],
-                    "metadata": unit_meta,
-                })
+                uid = self._doc_id(unit, meta.get("timestamp", ""))
+                pending_units.append((uid, unit, unit_meta))
 
-        if not entries:
+        if not pending_units:
             return 0
+
+        # 一次性批量向量化（BGE-M3 下比逐条 encode 快数倍）
+        emb_model_name, emb_dim = _active_embedding_meta()
+        vectors = _embed_texts([u[1] for u in pending_units])
+        entries = []
+        for (uid, unit, unit_meta), vec in zip(pending_units, vectors):
+            unit_meta["embedding_model"] = emb_model_name
+            unit_meta["embedding_dim"] = len(vec) if vec else emb_dim
+            entries.append({
+                "id": uid,
+                "text": unit,
+                "embedding": vec,
+                "metadata": unit_meta,
+            })
 
         if self._backend == "chroma":
             self._collection.add(
@@ -281,6 +316,51 @@ class KnowledgeBase:
             self._save()
         return len(entries)
 
+    # ── 访问控制过滤（Day 19: 排序前过滤，防止越权文档进入候选集） ──
+    @staticmethod
+    def _is_authorized(
+        meta: dict,
+        user_id: Optional[str] = None,
+        user_roles: Optional[list[str]] = None,
+    ) -> bool:
+        """在打分排序前执行元数据 ACL 检查。未配置权限字段的公开文档默认放行。"""
+        allowed_users = meta.get("allowed_users")
+        allowed_roles = meta.get("allowed_roles")
+        owner_id = meta.get("owner_id")
+        access_level = str(meta.get("access_level", "public")).lower()
+
+        if isinstance(allowed_users, list) and len(allowed_users) > 0:
+            if not user_id or user_id not in allowed_users:
+                return False
+
+        if isinstance(allowed_roles, list) and len(allowed_roles) > 0:
+            roles_set = set(user_roles or [])
+            if "public" not in allowed_roles and not (roles_set & set(allowed_roles)):
+                return False
+
+        if access_level in ("restricted", "confidential", "private"):
+            if owner_id:
+                if user_id != owner_id and not (isinstance(allowed_users, list) and user_id in allowed_users):
+                    return False
+            elif not (isinstance(allowed_users, list) and user_id in allowed_users):
+                return False
+
+        return True
+
+    def reindex_embeddings(self) -> int:
+        """用当前生效的向量化模型（如 BGE-M3 1024 维）重建 JSON 知识库中全部文档的向量。"""
+        if self._backend == "chroma" or not self._docs:
+            return 0
+        emb_model_name, _ = _active_embedding_meta()
+        vectors = _embed_texts([d["text"] for d in self._docs])
+        for d, vec in zip(self._docs, vectors):
+            d["embedding"] = vec
+            meta = d.setdefault("metadata", {})
+            meta["embedding_model"] = emb_model_name
+            meta["embedding_dim"] = len(vec)
+        self._save()
+        return len(self._docs)
+
     # ── 混合检索 ──
     def search(
         self,
@@ -288,24 +368,37 @@ class KnowledgeBase:
         top_k: int = 5,
         freshness_bias: bool = True,
         max_age_days: Optional[int] = None,
+        user_id: Optional[str] = None,
+        user_roles: Optional[list[str]] = None,
     ) -> list[dict]:
         """
-        混合检索：向量相似度 + 关键词加分 + 新鲜度衰减。
+        混合检索：权限前置过滤 → 向量相似度 + 关键词加分 + 新鲜度衰减。
+        若检测到历史向量维度与当前模型不一致（如旧 256 维哈希切换到 1024 维 BGE-M3），
+        自动批量重建索引并持久化，防止静默退化为 0 分。
         Returns: [{"text", "score", "metadata"}, ...]
         """
         if self._backend == "chroma":
-            return self._search_chroma(query, top_k, freshness_bias, max_age_days)
+            return self._search_chroma(
+                query, top_k, freshness_bias, max_age_days,
+                user_id=user_id, user_roles=user_roles,
+            )
 
         if not self._docs:
             return []
 
         query_embedding = _embed_texts([query])[0]
+        target_dim = len(query_embedding)
+        if any(len(d.get("embedding", [])) != target_dim for d in self._docs):
+            self.reindex_embeddings()
         query_terms = {t for t in query.lower().split() if len(t) >= 2}
         now = time.time()
 
         scored: list[dict] = []
         for d in self._docs:
             meta = d.get("metadata", {}) or {}
+            # 排序前权限过滤（Lloyds 实践：防止未授权文档进入候选集）
+            if not self._is_authorized(meta, user_id=user_id, user_roles=user_roles):
+                continue
             similarity = _cosine(query_embedding, d.get("embedding", []))
 
             # 关键词精确匹配加分（3.2.3）
@@ -338,7 +431,15 @@ class KnowledgeBase:
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:top_k]
 
-    def _search_chroma(self, query, top_k, freshness_bias, max_age_days) -> list[dict]:
+    def _search_chroma(
+        self,
+        query,
+        top_k,
+        freshness_bias,
+        max_age_days,
+        user_id: Optional[str] = None,
+        user_roles: Optional[list[str]] = None,
+    ) -> list[dict]:
         if self._collection.count() == 0:
             return []
         query_embedding = _embed_texts([query])[0]
@@ -356,6 +457,8 @@ class KnowledgeBase:
         scored = []
         for i, doc in enumerate(docs):
             meta = metas[i] or {}
+            if not self._is_authorized(meta, user_id=user_id, user_roles=user_roles):
+                continue
             similarity = 1.0 - float(dists[i])
             keyword_bonus = 0.0
             doc_lower = doc.lower()

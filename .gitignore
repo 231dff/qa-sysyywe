@@ -102,3 +102,17 @@ frontend/*.tsbuildinfo
 # ★ 本地大模型及下载文件（绝对不要传到 GitHub）
 # ============================================================
 models/
+
+
+
+# Ignore Smart Environment folder
+.smart-env
+
+# ============================================================
+# 个人笔记 / 临时改造说明 / 根目录误生成的 Node 锁文件
+# ============================================================
+.obsidian/
+rewrite.md
+INTERVIEW_NOTES.md
+/package.json
+/package-lock.json
